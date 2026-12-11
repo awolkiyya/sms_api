@@ -1,3 +1,4 @@
+
 <?php
 
 use Illuminate\Support\Facades\Route;
@@ -10,6 +11,7 @@ use Illuminate\Support\Facades\Route;
 | API version: v1
 |
 | Public routes:
+| - Ping
 | - Login
 | - Forgot password
 | - Verify password reset OTP
@@ -31,6 +33,22 @@ use Illuminate\Support\Facades\Route;
 */
 
 Route::prefix('v1')->group(function () {
+
+    /*
+    |--------------------------------------------------------------------------
+    | Health Check
+    |--------------------------------------------------------------------------
+    */
+
+    Route::get('/ping', function () {
+        return response()->json([
+            'success' => true,
+            'message' => 'Adama Trade SMS API is running.',
+            'service' => 'Adama City Trade SMS Management System',
+            'version' => 'v1',
+            'timestamp' => now()->toIso8601String(),
+        ]);
+    })->name('api.ping');
 
     /*
     |--------------------------------------------------------------------------
