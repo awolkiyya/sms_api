@@ -1,9 +1,8 @@
-
 services:
   # ==================================================
-  # POSTGRESQL DATABASE
+  # TRADE SMS POSTGRESQL DATABASE
   # ==================================================
-  db:
+  postgres-db:
     image: postgres:16-alpine
 
     container_name: adama-trade-sms-db
@@ -56,7 +55,7 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
-      DB_HOST: db
+      DB_HOST: postgres-db
       DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
 
@@ -67,7 +66,7 @@ services:
       - "9000"
 
     depends_on:
-      db:
+      postgres-db:
         condition: service_healthy
 
     networks:
@@ -138,7 +137,7 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
-      DB_HOST: db
+      DB_HOST: postgres-db
       DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
 
@@ -155,7 +154,7 @@ services:
       - laravel-storage:/var/www/html/storage
 
     depends_on:
-      db:
+      postgres-db:
         condition: service_healthy
 
     networks:
@@ -184,7 +183,7 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
-      DB_HOST: db
+      DB_HOST: postgres-db
       DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
 
@@ -197,7 +196,7 @@ services:
       - laravel-storage:/var/www/html/storage
 
     depends_on:
-      db:
+      postgres-db:
         condition: service_healthy
 
     networks:
@@ -209,9 +208,9 @@ services:
         max-size: "10m"
         max-file: "5"
 
-# ====================================================
+# ==================================================
 # PERSISTENT STORAGE
-# ====================================================
+# ==================================================
 volumes:
   laravel-storage:
     name: adama-trade-sms-api-storage
@@ -219,9 +218,9 @@ volumes:
   postgres-data:
     name: adama-trade-sms-postgres-data
 
-# ====================================================
+# ==================================================
 # NETWORKS
-# ====================================================
+# ==================================================
 networks:
   adama-api-network:
     name: adama-trade-sms-api-network
