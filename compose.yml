@@ -1,6 +1,43 @@
 
 services:
   # ==================================================
+  # POSTGRESQL DATABASE
+  # ==================================================
+  db:
+    image: postgres:16-alpine
+
+    container_name: adama-trade-sms-db
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:?DB_DATABASE is required}
+      POSTGRES_USER: ${DB_USERNAME:?DB_USERNAME is required}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      TZ: Africa/Addis_Ababa
+      PGTZ: Africa/Addis_Ababa
+
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+    networks:
+      - adama-api-network
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ==================================================
   # LARAVEL APPLICATION
   # ==================================================
   app:
@@ -19,6 +56,8 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
+      DB_HOST: db
+      DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
 
     volumes:
@@ -27,9 +66,12 @@ services:
     expose:
       - "9000"
 
+    depends_on:
+      db:
+        condition: service_healthy
+
     networks:
       - adama-api-network
-      - commercial-enforcement-db
 
     logging:
       driver: json-file
@@ -51,7 +93,8 @@ services:
     restart: unless-stopped
 
     depends_on:
-      - app
+      app:
+        condition: service_started
 
     ports:
       - "127.0.0.1:8080:80"
@@ -95,6 +138,8 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
+      DB_HOST: db
+      DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
 
     command:
@@ -110,10 +155,11 @@ services:
       - laravel-storage:/var/www/html/storage
 
     depends_on:
-      - app
+      db:
+        condition: service_healthy
 
     networks:
-      - commercial-enforcement-db
+      - adama-api-network
 
     stop_grace_period: 5m
 
@@ -138,6 +184,8 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
+      DB_HOST: db
+      DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
 
     command:
@@ -149,10 +197,11 @@ services:
       - laravel-storage:/var/www/html/storage
 
     depends_on:
-      - app
+      db:
+        condition: service_healthy
 
     networks:
-      - commercial-enforcement-db
+      - adama-api-network
 
     logging:
       driver: json-file
@@ -167,6 +216,9 @@ volumes:
   laravel-storage:
     name: adama-trade-sms-api-storage
 
+  postgres-data:
+    name: adama-trade-sms-postgres-data
+
 # ====================================================
 # NETWORKS
 # ====================================================
@@ -174,7 +226,3 @@ networks:
   adama-api-network:
     name: adama-trade-sms-api-network
     driver: bridge
-
-  commercial-enforcement-db:
-    external: true
-    name: commercial_enforcement_api_backend
