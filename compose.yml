@@ -1,9 +1,8 @@
-services:
 
+services:
   # ==================================================
   # LARAVEL APPLICATION
   # ==================================================
-
   app:
     image: adama-trade-sms-api:production
 
@@ -12,7 +11,6 @@ services:
       dockerfile: Dockerfile
 
     container_name: adama-trade-sms-api
-
     restart: unless-stopped
 
     env_file:
@@ -31,6 +29,7 @@ services:
 
     networks:
       - adama-api-network
+      - commercial-enforcement-db
 
     logging:
       driver: json-file
@@ -41,7 +40,6 @@ services:
   # ==================================================
   # NGINX
   # ==================================================
-
   nginx:
     image: adama-trade-sms-nginx:production
 
@@ -50,7 +48,6 @@ services:
       dockerfile: nginx/Dockerfile
 
     container_name: adama-trade-sms-nginx
-
     restart: unless-stopped
 
     depends_on:
@@ -86,12 +83,10 @@ services:
   # ==================================================
   # QUEUE WORKER
   # ==================================================
-
   queue:
     image: adama-trade-sms-api:production
 
     container_name: adama-trade-sms-queue
-
     restart: unless-stopped
 
     env_file:
@@ -118,7 +113,7 @@ services:
       - app
 
     networks:
-      - adama-api-network
+      - commercial-enforcement-db
 
     stop_grace_period: 5m
 
@@ -131,12 +126,10 @@ services:
   # ==================================================
   # LARAVEL SCHEDULER
   # ==================================================
-
   scheduler:
     image: adama-trade-sms-api:production
 
     container_name: adama-trade-sms-scheduler
-
     restart: unless-stopped
 
     env_file:
@@ -159,7 +152,7 @@ services:
       - app
 
     networks:
-      - adama-api-network
+      - commercial-enforcement-db
 
     logging:
       driver: json-file
@@ -170,16 +163,18 @@ services:
 # ====================================================
 # PERSISTENT STORAGE
 # ====================================================
-
 volumes:
   laravel-storage:
     name: adama-trade-sms-api-storage
 
 # ====================================================
-# INTERNAL NETWORK
+# NETWORKS
 # ====================================================
-
 networks:
   adama-api-network:
     name: adama-trade-sms-api-network
     driver: bridge
+
+  commercial-enforcement-db:
+    external: true
+    name: commercial_enforcement_api_backend
