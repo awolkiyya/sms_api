@@ -14,7 +14,7 @@ services:
     restart: unless-stopped
 
     env_file:
-      - .env
+      - .env.production
 
     environment:
       APP_ENV: production
@@ -90,7 +90,7 @@ services:
     restart: unless-stopped
 
     env_file:
-      - .env
+      - .env.production
 
     environment:
       APP_ENV: production
@@ -133,7 +133,7 @@ services:
     restart: unless-stopped
 
     env_file:
-      - .env
+      - .env.production
 
     environment:
       APP_ENV: production
