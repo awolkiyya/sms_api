@@ -1,0 +1,185 @@
+services:
+
+  # ==================================================
+  # LARAVEL APPLICATION
+  # ==================================================
+
+  app:
+    image: adama-trade-sms-api:production
+
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: adama-trade-sms-api
+
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      TZ: Africa/Addis_Ababa
+
+    volumes:
+      - laravel-storage:/var/www/html/storage
+
+    expose:
+      - "9000"
+
+    networks:
+      - adama-api-network
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ==================================================
+  # NGINX
+  # ==================================================
+
+  nginx:
+    image: adama-trade-sms-nginx:production
+
+    build:
+      context: .
+      dockerfile: nginx/Dockerfile
+
+    container_name: adama-trade-sms-nginx
+
+    restart: unless-stopped
+
+    depends_on:
+      - app
+
+    ports:
+      - "127.0.0.1:8080:80"
+
+    volumes:
+      - laravel-storage:/var/www/html/storage:ro
+
+    networks:
+      - adama-api-network
+
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -q
+        - -O
+        - /dev/null
+        - http://127.0.0.1/health
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ==================================================
+  # QUEUE WORKER
+  # ==================================================
+
+  queue:
+    image: adama-trade-sms-api:production
+
+    container_name: adama-trade-sms-queue
+
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      TZ: Africa/Addis_Ababa
+
+    command:
+      - php
+      - artisan
+      - queue:work
+      - --sleep=3
+      - --tries=3
+      - --timeout=300
+      - --max-time=3600
+
+    volumes:
+      - laravel-storage:/var/www/html/storage
+
+    depends_on:
+      - app
+
+    networks:
+      - adama-api-network
+
+    stop_grace_period: 5m
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ==================================================
+  # LARAVEL SCHEDULER
+  # ==================================================
+
+  scheduler:
+    image: adama-trade-sms-api:production
+
+    container_name: adama-trade-sms-scheduler
+
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      TZ: Africa/Addis_Ababa
+
+    command:
+      - php
+      - artisan
+      - schedule:work
+
+    volumes:
+      - laravel-storage:/var/www/html/storage
+
+    depends_on:
+      - app
+
+    networks:
+      - adama-api-network
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+# ====================================================
+# PERSISTENT STORAGE
+# ====================================================
+
+volumes:
+  laravel-storage:
+    name: adama-trade-sms-api-storage
+
+# ====================================================
+# INTERNAL NETWORK
+# ====================================================
+
+networks:
+  adama-api-network:
+    name: adama-trade-sms-api-network
+    driver: bridge
