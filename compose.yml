@@ -1,3 +1,4 @@
+
 services:
   # ==================================================
   # TRADE SMS POSTGRESQL DATABASE
@@ -96,7 +97,7 @@ services:
         condition: service_started
 
     ports:
-      - "8000:80"
+      - "8080:80"
 
     volumes:
       - laravel-storage:/var/www/html/storage:ro
