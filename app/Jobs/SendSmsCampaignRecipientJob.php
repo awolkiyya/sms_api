@@ -2,10 +2,10 @@
 
 namespace App\Jobs;
 
+use App\Contracts\SmsGatewayInterface;
 use App\Models\SmsCampaign;
 use App\Models\SmsCampaignRecipient;
 use App\Modules\Sms\Services\SmsCampaignRecipientMessageService;
-use App\Services\SmsService;
 use Illuminate\Bus\Batchable;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -28,14 +28,25 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
 
     public int $tries = 1;
 
+    /**
+     * Whether execution reached the gateway call.
+     *
+     * This flag is only useful during normal exception handling.
+     * It is not durable across worker termination.
+     */
+    private bool $sendAttempted = false;
+
     public function __construct(
         public string $recipientId
     ) {
         $this->onQueue('sms-campaigns');
     }
 
+    /**
+     * Execute the SMS recipient job.
+     */
     public function handle(
-        SmsService $smsService,
+        SmsGatewayInterface $smsGateway,
         SmsCampaignRecipientMessageService $messageService
     ): void {
         if ($this->batch()?->cancelled()) {
@@ -48,61 +59,74 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
             return;
         }
 
-        $sendAttempted = false;
-
         try {
             // Build the personalized multilingual message.
             $message = $messageService->build($recipient);
 
-            // From this point onward, a lost response may mean
-            // that the gateway accepted the SMS.
-            $sendAttempted = true;
+            // From this point onward, the gateway may accept the SMS.
+            $this->sendAttempted = true;
 
-            $response = $smsService->sendByPhone(
+            $response = $smsGateway->send(
                 $recipient->phone_number_snapshot,
                 $message
             );
 
-            if (!empty($response['accepted'])) {
+            // An invalid response means the delivery outcome is unknown.
+            if (!is_array($response)) {
+                $this->markFailed([
+                    'error' => 'Invalid SMS gateway response.',
+                    'provider_response' => null,
+                ], true);
+
+                return;
+            }
+
+            // The gateway contract must return actual boolean values.
+            if (($response['accepted'] ?? false) === true) {
                 $this->markSent($response);
 
                 return;
             }
 
-            if (!empty($response['rejected'])) {
+            if (($response['rejected'] ?? false) === true) {
                 $this->markRejected($response);
 
                 return;
             }
 
+            // An unrecognized response is ambiguous by default.
             $this->markFailed(
                 $response,
-                (bool) ($response['ambiguous'] ?? false)
+                (bool) ($response['ambiguous'] ?? true)
             );
         } catch (Throwable $exception) {
-            $this->markFailed(
-                [
-                    'error' => $exception->getMessage(),
-                    'provider_response' => null,
-                ],
-                $sendAttempted
-            );
-
             Log::error('SMS recipient job failed.', [
                 'campaign_id' => $recipient->campaign_id,
                 'recipient_id' => $recipient->id,
-                'send_attempted' => $sendAttempted,
+                'send_attempted' => $this->sendAttempted,
                 'exception' => $exception->getMessage(),
             ]);
 
-            // Do not rethrow: this job has already recorded its outcome.
+            /*
+             * If the gateway call was reached, the SMS may already have
+             * been accepted even if an exception occurred.
+             *
+             * If this database update fails, allow the exception to
+             * propagate so Laravel does not incorrectly mark the job DONE.
+             */
+            $this->markFailed([
+                'error' => $exception->getMessage(),
+                'provider_response' => null,
+            ], $this->sendAttempted);
         }
     }
 
     /**
      * Atomically claim a pending recipient.
      *
-     * Lock order is always campaign first, recipient second.
+     * Lock order:
+     * 1. Campaign
+     * 2. Recipient
      */
     private function claimRecipient(): ?SmsCampaignRecipient
     {
@@ -126,6 +150,14 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
                 return null;
             }
 
+            // Defense in depth against premature execution.
+            if (
+                $campaign->scheduled_at !== null
+                && $campaign->scheduled_at->isFuture()
+            ) {
+                return null;
+            }
+
             $recipient = SmsCampaignRecipient::query()
                 ->lockForUpdate()
                 ->find($this->recipientId);
@@ -137,13 +169,15 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
                 return null;
             }
 
+            $timestamp = now();
+
             $recipient->delivery_status =
                 SmsCampaignRecipient::STATUS_QUEUED;
 
             $recipient->attempts++;
 
-            $recipient->queued_at = now();
-            $recipient->last_attempted_at = now();
+            $recipient->queued_at = $timestamp;
+            $recipient->last_attempted_at = $timestamp;
             $recipient->failed_at = null;
             $recipient->error_message = null;
 
@@ -154,95 +188,111 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
     }
 
     /**
-     * Mark the recipient as successfully accepted by the SMS gateway.
+     * Mark the recipient as successfully accepted by the gateway.
      */
     private function markSent(array $response): void
     {
-        $this->updateClaimedRecipient(function (
-            SmsCampaignRecipient $recipient
-        ) use ($response) {
-            $recipient->delivery_status =
-                SmsCampaignRecipient::STATUS_SENT;
+        $this->updateClaimedRecipient(
+            function (SmsCampaignRecipient $recipient) use ($response) {
+                $timestamp = now();
 
-            $recipient->provider_message_id =
-                $response['provider_message_id'] ?? null;
+                $recipient->delivery_status =
+                    SmsCampaignRecipient::STATUS_SENT;
 
-            $recipient->provider_response =
-                $this->deliveryMetadata($response, false);
+                $recipient->provider_message_id =
+                    $this->providerMessageId($response);
 
-            $recipient->error_message = null;
-            $recipient->sent_at = now();
-            $recipient->failed_at = null;
+                $recipient->provider_response =
+                    $this->deliveryMetadata($response, false);
 
-            $recipient->save();
-        });
+                $recipient->error_message = null;
+                $recipient->sent_at = $timestamp;
+                $recipient->failed_at = null;
+
+                $recipient->save();
+            }
+        );
     }
 
     /**
-     * Mark a recipient as rejected by the gateway.
+     * Mark a recipient as definitively rejected by the gateway.
      *
-     * Rejected messages are not eligible for automatic retry.
+     * A definitive rejection is not automatically retried.
      */
     private function markRejected(array $response): void
     {
-        $this->updateClaimedRecipient(function (
-            SmsCampaignRecipient $recipient
-        ) use ($response) {
-            $recipient->delivery_status =
-                SmsCampaignRecipient::STATUS_REJECTED;
+        $this->updateClaimedRecipient(
+            function (SmsCampaignRecipient $recipient) use ($response) {
+                $timestamp = now();
 
-            $recipient->provider_message_id =
-                $response['provider_message_id'] ?? null;
+                $recipient->delivery_status =
+                    SmsCampaignRecipient::STATUS_REJECTED;
 
-            $recipient->provider_response =
-                $this->deliveryMetadata(
-                    $response,
-                    (bool) ($response['ambiguous'] ?? false)
-                );
+                $recipient->provider_message_id =
+                    $this->providerMessageId($response);
 
-            $recipient->error_message =
-                $response['error'] ?? 'SMS was rejected by the gateway.';
+                // A definitive rejection means the provider did not accept it.
+                $recipient->provider_response =
+                    $this->deliveryMetadata($response, false);
 
-            $recipient->failed_at = now();
-            $recipient->sent_at = null;
+                $recipient->error_message =
+                    $this->errorMessage(
+                        $response,
+                        'SMS was rejected by the gateway.'
+                    );
 
-            $recipient->save();
-        });
+                $recipient->failed_at = $timestamp;
+                $recipient->sent_at = null;
+
+                $recipient->save();
+            }
+        );
     }
 
     /**
      * Mark a recipient as failed.
      *
-     * Ambiguous outcomes must not be blindly retried.
+     * Ambiguous outcomes must never be blindly retried.
      */
     private function markFailed(
         array $response,
         bool $ambiguous
     ): void {
-        $this->updateClaimedRecipient(function (
-            SmsCampaignRecipient $recipient
-        ) use ($response, $ambiguous) {
-            $recipient->delivery_status =
-                SmsCampaignRecipient::STATUS_FAILED;
+        $this->updateClaimedRecipient(
+            function (SmsCampaignRecipient $recipient) use (
+                $response,
+                $ambiguous
+            ) {
+                $timestamp = now();
 
-            $recipient->provider_message_id =
-                $response['provider_message_id'] ?? null;
+                $recipient->delivery_status =
+                    SmsCampaignRecipient::STATUS_FAILED;
 
-            $recipient->provider_response =
-                $this->deliveryMetadata($response, $ambiguous);
+                $recipient->provider_message_id =
+                    $this->providerMessageId($response);
 
-            $recipient->error_message =
-                $response['error'] ?? 'SMS sending failed.';
+                $recipient->provider_response =
+                    $this->deliveryMetadata($response, $ambiguous);
 
-            $recipient->failed_at = now();
-            $recipient->sent_at = null;
+                $recipient->error_message =
+                    $this->errorMessage(
+                        $response,
+                        'SMS sending failed.'
+                    );
 
-            $recipient->save();
-        });
+                $recipient->failed_at = $timestamp;
+                $recipient->sent_at = null;
+
+                $recipient->save();
+            }
+        );
     }
 
     /**
      * Update a recipient only while it is still QUEUED.
+     *
+     * This prevents a late failure callback from overwriting an already
+     * recorded SENT, FAILED, or REJECTED result.
      */
     private function updateClaimedRecipient(callable $callback): void
     {
@@ -302,25 +352,58 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
     }
 
     /**
-     * Fallback when Laravel marks this job as failed unexpectedly.
+     * Extract a valid provider message ID.
+     */
+    private function providerMessageId(array $response): ?string
+    {
+        $messageId = $response['provider_message_id'] ?? null;
+
+        if (!is_string($messageId) && !is_numeric($messageId)) {
+            return null;
+        }
+
+        $messageId = trim((string) $messageId);
+
+        return $messageId !== '' ? $messageId : null;
+    }
+
+    /**
+     * Extract a safe error message.
+     */
+    private function errorMessage(
+        array $response,
+        string $default
+    ): string {
+        $error = $response['error'] ?? null;
+
+        if (!is_string($error) && !is_numeric($error)) {
+            return $default;
+        }
+
+        $error = trim((string) $error);
+
+        return $error !== '' ? $error : $default;
+    }
+
+    /**
+     * Fallback when Laravel permanently fails this job.
      *
-     * A queued recipient is conservatively marked ambiguous because
-     * the worker may have stopped after the gateway accepted the SMS.
+     * A worker may terminate after the gateway accepts the SMS but before
+     * the result is persisted. Therefore, this outcome is always ambiguous.
      */
     public function failed(?Throwable $exception): void
     {
-        $this->markFailed(
-            [
-                'error' => $exception?->getMessage()
-                    ?? 'SMS queue job failed unexpectedly.',
-                'provider_response' => null,
-            ],
-            true
-        );
-
         Log::error('SMS recipient queue job permanently failed.', [
             'recipient_id' => $this->recipientId,
+            'send_attempted' => $this->sendAttempted,
+            'outcome' => 'AMBIGUOUS',
             'exception' => $exception?->getMessage(),
         ]);
+
+        $this->markFailed([
+            'error' => $exception?->getMessage()
+                ?? 'SMS queue job failed unexpectedly.',
+            'provider_response' => null,
+        ], true);
     }
 }

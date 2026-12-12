@@ -145,16 +145,35 @@ class SmsCampaignRecipient extends Model
         return $this->delivery_status === self::STATUS_REJECTED;
     }
 
+    /**
+     * Determine whether the delivery has a final recorded outcome.
+     *
+     * QUEUED is deliberately excluded because its gateway outcome
+     * may still be unknown.
+     */
+    public function hasTerminalStatus(): bool
+    {
+        return in_array(
+            $this->delivery_status,
+            [
+                self::STATUS_SENT,
+                self::STATUS_FAILED,
+                self::STATUS_REJECTED,
+            ],
+            true
+        );
+    }
+
     /*
     |--------------------------------------------------------------------------
-    | Retry Helpers
+    | Gateway Outcome Helpers
     |--------------------------------------------------------------------------
     */
 
     /**
-     * Determine whether the recipient has an ambiguous gateway outcome.
+     * Determine whether the gateway outcome is ambiguous.
      *
-     * An ambiguous outcome must never be automatically retried.
+     * Ambiguous outcomes must never be automatically retried.
      */
     public function hasAmbiguousOutcome(): bool
     {
@@ -164,22 +183,74 @@ class SmsCampaignRecipient extends Model
             return false;
         }
 
-        return (
-            $providerResponse['_delivery']['ambiguous'] ?? false
-        ) === true;
+        $deliveryMetadata = $providerResponse['_delivery'] ?? null;
+
+        if (!is_array($deliveryMetadata)) {
+            return false;
+        }
+
+        return ($deliveryMetadata['ambiguous'] ?? false) === true;
     }
 
     /**
-     * Determine whether the recipient is eligible for retry.
+     * Determine whether the gateway response contains delivery metadata.
+     */
+    public function hasDeliveryMetadata(): bool
+    {
+        return is_array($this->provider_response)
+            && isset($this->provider_response['_delivery'])
+            && is_array($this->provider_response['_delivery']);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Retry Helpers
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Determine whether the maximum number of attempts has been reached.
+     */
+    public function hasExceededRetryLimit(): bool
+    {
+        return $this->attempts >= self::MAX_ATTEMPTS;
+    }
+
+    /**
+     * Determine whether this recipient is eligible for retry.
      *
-     * Only FAILED recipients can be retried.
+     * Only definite FAILED outcomes can be retried.
+     *
      * REJECTED recipients are never retried.
-     * Ambiguous gateway outcomes are never automatically retried.
+     * Ambiguous outcomes are never automatically retried.
      */
     public function canRetry(): bool
     {
         return $this->isFailed()
-            && $this->attempts < self::MAX_ATTEMPTS
+            && !$this->hasExceededRetryLimit()
             && !$this->hasAmbiguousOutcome();
+    }
+
+    /**
+     * Determine whether the recipient has permanently failed.
+     */
+    public function isPermanentlyFailed(): bool
+    {
+        return $this->isRejected()
+            || (
+                $this->isFailed()
+                && (
+                    $this->hasExceededRetryLimit()
+                    || $this->hasAmbiguousOutcome()
+                )
+            );
+    }
+
+    /**
+     * Determine whether the recipient is waiting for another attempt.
+     */
+    public function isRetryable(): bool
+    {
+        return $this->canRetry();
     }
 }

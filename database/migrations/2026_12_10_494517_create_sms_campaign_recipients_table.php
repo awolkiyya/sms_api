@@ -1,4 +1,5 @@
 <?php
+
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
@@ -64,7 +65,7 @@ return new class extends Migration
                 'campaign_recipient_status_index'
             );
 
-            // Efficient selection of failed recipients for retry.
+            // Efficient retry selection.
             $table->index(
                 ['campaign_id', 'delivery_status', 'attempts'],
                 'campaign_recipient_retry_index'
@@ -77,7 +78,10 @@ return new class extends Migration
             );
 
             // Provider callback lookup.
-            $table->index('provider_message_id');
+            $table->index(
+                'provider_message_id',
+                'campaign_recipient_provider_message_index'
+            );
         });
     }
 

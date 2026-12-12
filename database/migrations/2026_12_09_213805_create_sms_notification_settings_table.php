@@ -29,6 +29,10 @@ return new class extends Migration
             // Number of days relative to the payment deadline.
             $table->unsignedInteger('days_offset');
 
+            // Daily sending times in 24-hour format.
+            // Example: ["08:00", "12:00", "17:00"].
+            $table->json('notification_times');
+
             // Enable or disable this notification rule.
             $table->boolean('is_enabled')->default(true);
 

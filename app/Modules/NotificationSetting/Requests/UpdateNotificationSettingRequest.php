@@ -16,13 +16,6 @@ class UpdateNotificationSettingRequest extends FormRequest
 
     public function rules(): array
     {
-        $setting = $this->route('notification_setting')
-            ?? $this->route('notificationSetting');
-
-        $settingId = $setting instanceof SmsNotificationSetting
-            ? $setting->id
-            : $setting;
-
         return [
             'name' => [
                 'sometimes',
@@ -55,6 +48,21 @@ class UpdateNotificationSettingRequest extends FormRequest
                 'integer',
                 'min:1',
                 'max:365',
+            ],
+
+            'notification_times' => [
+                'sometimes',
+                'required',
+                'array',
+                'min:1',
+                'max:10',
+            ],
+
+            'notification_times.*' => [
+                'required',
+                'string',
+                'regex:/^(?:[01]\d|2[0-3]):[0-5]\d$/',
+                'distinct:strict',
             ],
 
             'is_enabled' => [

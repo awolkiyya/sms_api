@@ -45,6 +45,20 @@ class StoreNotificationSettingRequest extends FormRequest
                 'max:365',
             ],
 
+            'notification_times' => [
+                'required',
+                'array',
+                'min:1',
+                'max:10',
+            ],
+
+            'notification_times.*' => [
+                'required',
+                'string',
+                'regex:/^(?:[01]\d|2[0-3]):[0-5]\d$/',
+                'distinct:strict',
+            ],
+
             'is_enabled' => [
                 'sometimes',
                 'boolean',

@@ -11,44 +11,40 @@ class SmsNotificationSettingSeeder extends Seeder
     {
         $settings = [
             [
-                'name' => 'Payment reminder - 10 days before',
                 'notification_type' => 'PAYMENT_REMINDER',
                 'timing_type' => 'BEFORE',
                 'days_offset' => 10,
+                'name' => 'Payment reminder - 10 days before',
+                'notification_times' => ['08:00'],
                 'is_enabled' => true,
                 'sort_order' => 1,
             ],
             [
-                'name' => 'Payment reminder - 5 days before',
                 'notification_type' => 'PAYMENT_REMINDER',
                 'timing_type' => 'BEFORE',
                 'days_offset' => 5,
+                'name' => 'Payment reminder - 5 days before',
+                'notification_times' => ['08:00', '17:00'],
                 'is_enabled' => true,
                 'sort_order' => 2,
             ],
             [
-                'name' => 'Payment reminder - 3 days before',
                 'notification_type' => 'PAYMENT_REMINDER',
                 'timing_type' => 'BEFORE',
-                'days_offset' => 3,
+                'days_offset' => 1,
+                'name' => 'Payment reminder - 1 day before',
+                'notification_times' => ['08:00', '12:00', '17:00'],
                 'is_enabled' => true,
                 'sort_order' => 3,
             ],
             [
-                'name' => 'Payment reminder - 1 day before',
-                'notification_type' => 'PAYMENT_REMINDER',
-                'timing_type' => 'BEFORE',
-                'days_offset' => 1,
-                'is_enabled' => true,
-                'sort_order' => 4,
-            ],
-            [
-                'name' => 'Penalty notice - 1 day after',
                 'notification_type' => 'PENALTY_NOTICE',
                 'timing_type' => 'AFTER',
                 'days_offset' => 1,
-                'is_enabled' => false,
-                'sort_order' => 5,
+                'name' => 'Penalty notice - 1 day after',
+                'notification_times' => ['09:00'],
+                'is_enabled' => true,
+                'sort_order' => 4,
             ],
         ];
 
@@ -59,7 +55,12 @@ class SmsNotificationSettingSeeder extends Seeder
                     'timing_type' => $setting['timing_type'],
                     'days_offset' => $setting['days_offset'],
                 ],
-                $setting
+                [
+                    'name' => $setting['name'],
+                    'notification_times' => $setting['notification_times'],
+                    'is_enabled' => $setting['is_enabled'],
+                    'sort_order' => $setting['sort_order'],
+                ]
             );
         }
     }

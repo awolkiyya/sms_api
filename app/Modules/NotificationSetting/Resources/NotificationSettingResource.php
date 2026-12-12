@@ -20,7 +20,9 @@ class NotificationSettingResource extends JsonResource
 
             'days_offset' => $this->days_offset,
 
-            'is_enabled' => $this->is_enabled,
+            'notification_times' => $this->notification_times ?? [],
+
+            'is_enabled' => (bool) $this->is_enabled,
 
             'sort_order' => $this->sort_order,
 

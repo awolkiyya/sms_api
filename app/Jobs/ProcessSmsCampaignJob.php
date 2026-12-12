@@ -14,6 +14,7 @@ use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
 
@@ -36,9 +37,148 @@ class ProcessSmsCampaignJob implements ShouldQueue
         $this->onQueue('sms-campaigns');
     }
 
+    /**
+     * Process a campaign and dispatch its next recipient batch.
+     */
     public function handle(): void
     {
-        $campaign = DB::transaction(function () {
+        $campaign = $this->prepareCampaign();
+
+        if (!$campaign) {
+            return;
+        }
+
+        try {
+            /*
+            |--------------------------------------------------------------------------
+            | Generate Recipients
+            |--------------------------------------------------------------------------
+            */
+
+            if (!$campaign->isRecipientGenerationComplete()) {
+                $campaign->refresh();
+
+                if ($campaign->hasGenerationLock()) {
+                    Log::info(
+                        'SMS campaign recipient generation is already in progress.',
+                        [
+                            'campaign_id' => $this->campaignId,
+                            'generation_lock_expires_at' =>
+                                $campaign->generation_lock_expires_at,
+                        ]
+                    );
+
+                    return;
+                }
+
+                $totalRecipients = app(
+                    SmsCampaignRecipientCreationService::class
+                )->create($campaign);
+
+                // Another worker owns the generation lease.
+                if ($totalRecipients === null) {
+                    Log::info(
+                        'SMS campaign recipient generation was skipped because another worker owns the generation lock.',
+                        [
+                            'campaign_id' => $this->campaignId,
+                        ]
+                    );
+
+                    return;
+                }
+
+                $campaign->refresh();
+
+                if (!$campaign->isRecipientGenerationComplete()) {
+                    throw new RuntimeException(
+                        'Recipient generation returned successfully but was not finalized.'
+                    );
+                }
+
+                Log::info(
+                    'SMS campaign recipient generation completed.',
+                    [
+                        'campaign_id' => $this->campaignId,
+                        'total_recipients' => $totalRecipients,
+                    ]
+                );
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | Dispatch Next Recipient Batch
+            |--------------------------------------------------------------------------
+            */
+
+            $this->dispatchNextRecipientBatch();
+
+        } catch (Throwable $exception) {
+            $campaign = SmsCampaign::query()
+                ->find($this->campaignId);
+
+            if (!$campaign) {
+                Log::warning(
+                    'SMS campaign could not be found after a processing error.',
+                    [
+                        'campaign_id' => $this->campaignId,
+                        'exception' => $exception->getMessage(),
+                    ]
+                );
+
+                throw $exception;
+            }
+
+            /*
+             * Another worker may own recipient generation.
+             */
+            if (
+                !$campaign->isRecipientGenerationComplete()
+                && $campaign->hasGenerationLock()
+            ) {
+                Log::info(
+                    'SMS campaign generation is owned by another worker.',
+                    [
+                        'campaign_id' => $this->campaignId,
+                        'generation_lock_expires_at' =>
+                            $campaign->generation_lock_expires_at,
+                        'exception' => $exception->getMessage(),
+                    ]
+                );
+
+                return;
+            }
+
+            /*
+             * Never fail a campaign while a batch reservation exists.
+             *
+             * The batch may already have been persisted by Laravel.
+             */
+            if ($campaign->hasActiveBatch()) {
+                Log::warning(
+                    'SMS campaign has an unresolved batch reservation.',
+                    [
+                        'campaign_id' => $this->campaignId,
+                        'active_batch_id' => $campaign->active_batch_id,
+                        'active_batch_token' => $campaign->active_batch_token,
+                        'exception' => $exception->getMessage(),
+                    ]
+                );
+
+                return;
+            }
+
+            $this->failCampaign($exception);
+
+            throw $exception;
+        }
+    }
+
+    /**
+     * Validate and prepare the campaign for processing.
+     */
+    private function prepareCampaign(): ?SmsCampaign
+    {
+        return DB::transaction(function () {
             $campaign = SmsCampaign::query()
                 ->lockForUpdate()
                 ->find($this->campaignId);
@@ -47,106 +187,384 @@ class ProcessSmsCampaignJob implements ShouldQueue
                 return null;
             }
 
-            if ($campaign->status === SmsCampaign::STATUS_CANCELLED) {
+            // Terminal campaigns must never restart automatically.
+            if (in_array(
+                $campaign->status,
+                [
+                    SmsCampaign::STATUS_CANCELLED,
+                    SmsCampaign::STATUS_COMPLETED,
+                    SmsCampaign::STATUS_FAILED,
+                ],
+                true
+            )) {
                 return null;
             }
 
-            // Allow recovery if recipient generation previously failed.
-            $canResumeFailedGeneration =
-                $campaign->status === SmsCampaign::STATUS_FAILED
-                && $campaign->recipients_generated_at === null;
+            // Never process before the scheduled time.
+            if (
+                $campaign->scheduled_at !== null
+                && $campaign->scheduled_at->isFuture()
+            ) {
+                return null;
+            }
 
+            // An active batch must be reconciled first.
+            if ($campaign->hasActiveBatch()) {
+                Log::info(
+                    'SMS campaign processing skipped because a batch is active.',
+                    [
+                        'campaign_id' => $campaign->id,
+                        'active_batch_id' => $campaign->active_batch_id,
+                        'active_batch_token' => $campaign->active_batch_token,
+                    ]
+                );
+
+                return null;
+            }
+
+            // Accept PROCESSING, DRAFT, and SCHEDULED only.
             if (
                 $campaign->status !== SmsCampaign::STATUS_PROCESSING
-                && !$canResumeFailedGeneration
                 && !$campaign->canBeProcessed()
             ) {
                 return null;
             }
 
-            if ($campaign->status !== SmsCampaign::STATUS_PROCESSING) {
+            if (!$campaign->isProcessing()) {
                 $campaign->status = SmsCampaign::STATUS_PROCESSING;
                 $campaign->started_at ??= now();
                 $campaign->completed_at = null;
                 $campaign->failed_at = null;
+
                 $campaign->save();
             }
 
             return $campaign;
         }, 3);
+    }
 
-        if (!$campaign) {
+    /**
+     * Atomically reserve and dispatch the next recipient batch.
+     */
+    private function dispatchNextRecipientBatch(): void
+    {
+        $reservation = DB::transaction(function () {
+            $campaign = SmsCampaign::query()
+                ->lockForUpdate()
+                ->find($this->campaignId);
+
+            if (
+                !$campaign
+                || $campaign->status !== SmsCampaign::STATUS_PROCESSING
+                || $campaign->hasActiveBatch()
+                || !$campaign->isRecipientGenerationComplete()
+            ) {
+                return null;
+            }
+
+            // Defense in depth for scheduled campaigns.
+            if (
+                $campaign->scheduled_at !== null
+                && $campaign->scheduled_at->isFuture()
+            ) {
+                return null;
+            }
+
+            /*
+             * Only PENDING recipients can be dispatched.
+             *
+             * QUEUED recipients are never automatically resent because
+             * their previous gateway delivery outcome may be ambiguous.
+             */
+            $recipientIds = SmsCampaignRecipient::query()
+                ->where('campaign_id', $campaign->id)
+                ->where(
+                    'delivery_status',
+                    SmsCampaignRecipient::STATUS_PENDING
+                )
+                ->orderBy('id')
+                ->limit(self::RECIPIENTS_PER_BATCH)
+                ->pluck('id')
+                ->map(fn ($id) => (string) $id)
+                ->all();
+
+            if ($recipientIds === []) {
+                return [
+                    'empty' => true,
+                    'token' => null,
+                    'recipient_ids' => [],
+                ];
+            }
+
+            $token = (string) Str::uuid();
+
+            /*
+             * Laravel generates the batch ID during dispatch.
+             * We initially reserve the campaign using our own token.
+             */
+            $campaign->active_batch_token = $token;
+            $campaign->active_batch_id = null;
+            $campaign->batch_dispatching_at = now();
+
+            $campaign->save();
+
+            return [
+                'empty' => false,
+                'token' => $token,
+                'recipient_ids' => $recipientIds,
+            ];
+        }, 3);
+
+        if ($reservation === null) {
             return;
         }
 
+        /*
+        |--------------------------------------------------------------------------
+        | No Pending Recipients
+        |--------------------------------------------------------------------------
+        */
+
+        if ($reservation['empty']) {
+            $this->finalizeCampaign();
+
+            return;
+        }
+
+        $token = $reservation['token'];
+
         try {
-            // Generate recipients if generation has not completed.
-            if ($campaign->recipients_generated_at === null) {
-                app(SmsCampaignRecipientCreationService::class)
-                    ->create($campaign);
+            $jobs = [];
 
-                $campaign->refresh();
-            }
-
-            if ($campaign->recipients_generated_at === null) {
-                throw new RuntimeException(
-                    'Campaign recipient generation did not complete.'
+            foreach ($reservation['recipient_ids'] as $recipientId) {
+                $jobs[] = new SendSmsCampaignRecipientJob(
+                    $recipientId
                 );
             }
 
-            $this->dispatchNextRecipientBatch();
+            $campaignId = $this->campaignId;
+
+            /*
+             * Include the reservation token in the batch name.
+             *
+             * This allows recovery to identify a persisted batch even
+             * if the worker crashes before saving the generated batch ID.
+             */
+            $batch = Bus::batch($jobs)
+                ->name(
+                    "SMS Campaign {$campaignId} Reservation {$token}"
+                )
+                ->allowFailures()
+                ->finally(function (Batch $batch) use (
+                    $campaignId,
+                    $token
+                ) {
+                    try {
+                        /*
+                         * Release only this batch's reservation.
+                         *
+                         * The batch ID may be null if the batch finished
+                         * before the dispatching worker saved it.
+                         */
+                        self::releaseBatchReservation(
+                            $campaignId,
+                            $token,
+                            $batch->id
+                        );
+
+                        /*
+                         * Dispatch the next processing job.
+                         */
+                        self::dispatch($campaignId)
+                            ->onQueue('sms-campaigns');
+
+                        Log::info(
+                            'SMS campaign batch completed. Next processing job dispatched.',
+                            [
+                                'campaign_id' => $campaignId,
+                                'batch_id' => $batch->id,
+                                'processed_jobs' => $batch->processedJobs(),
+                                'failed_jobs' => $batch->failedJobs,
+                            ]
+                        );
+                    } catch (Throwable $exception) {
+                        Log::error(
+                            'SMS campaign batch completion callback failed.',
+                            [
+                                'campaign_id' => $campaignId,
+                                'batch_id' => $batch->id,
+                                'batch_token' => $token,
+                                'exception' => $exception->getMessage(),
+                            ]
+                        );
+
+                        /*
+                         * Scheduled recovery must inspect the batch
+                         * and campaign reservation before retrying.
+                         */
+                    }
+                })
+                ->onQueue('sms-campaigns')
+                ->dispatch();
+
+            /*
+             * Save Laravel's generated batch ID.
+             *
+             * If the batch has already finished and its callback released
+             * the reservation, this operation safely does nothing.
+             */
+            self::attachBatchId(
+                $campaignId,
+                $token,
+                $batch->id
+            );
+
+            Log::info(
+                'SMS campaign recipient batch dispatched.',
+                [
+                    'campaign_id' => $campaignId,
+                    'batch_id' => $batch->id,
+                    'batch_token' => $token,
+                    'recipient_count' => count(
+                        $reservation['recipient_ids']
+                    ),
+                ]
+            );
 
         } catch (Throwable $exception) {
-            $this->failCampaign($exception);
+            /*
+             * Do not release the reservation here.
+             *
+             * Laravel may already have persisted the batch.
+             * Recovery must inspect the reservation token and batch name.
+             */
+            Log::error(
+                'SMS campaign batch dispatch failed.',
+                [
+                    'campaign_id' => $this->campaignId,
+                    'batch_token' => $token,
+                    'exception' => $exception->getMessage(),
+                ]
+            );
 
             throw $exception;
         }
     }
 
     /**
-     * Dispatch the next bounded group of pending recipients.
+     * Attach Laravel's generated batch ID to the reservation.
      */
-    private function dispatchNextRecipientBatch(): void
-    {
-        $recipientIds = SmsCampaignRecipient::query()
-            ->where('campaign_id', $this->campaignId)
-            ->where(
-                'delivery_status',
-                SmsCampaignRecipient::STATUS_PENDING
-            )
-            ->orderBy('id')
-            ->limit(self::RECIPIENTS_PER_BATCH)
-            ->pluck('id');
+    private static function attachBatchId(
+        string $campaignId,
+        string $token,
+        string $batchId
+    ): void {
+        DB::transaction(function () use (
+            $campaignId,
+            $token,
+            $batchId
+        ) {
+            $campaign = SmsCampaign::query()
+                ->lockForUpdate()
+                ->find($campaignId);
 
-        if ($recipientIds->isEmpty()) {
-            $this->finalizeCampaign();
+            if (!$campaign) {
+                return;
+            }
 
-            return;
-        }
+            // The callback may already have released this reservation.
+            if ($campaign->active_batch_token !== $token) {
+                return;
+            }
 
-        $jobs = [];
+            // Do not overwrite a different batch ID.
+            if (
+                $campaign->active_batch_id !== null
+                && $campaign->active_batch_id !== $batchId
+            ) {
+                Log::warning(
+                    'SMS campaign batch ID could not be attached because another batch ID is already stored.',
+                    [
+                        'campaign_id' => $campaignId,
+                        'expected_batch_id' => $batchId,
+                        'current_batch_id' => $campaign->active_batch_id,
+                    ]
+                );
 
-        foreach ($recipientIds as $recipientId) {
-            $jobs[] = new SendSmsCampaignRecipientJob(
-                (string) $recipientId
-            );
-        }
+                return;
+            }
 
-        $campaignId = $this->campaignId;
+            $campaign->active_batch_id = $batchId;
 
-        Bus::batch($jobs)
-            ->name("SMS Campaign {$campaignId}")
-            ->allowFailures()
-            ->finally(function (Batch $batch) use ($campaignId) {
-                ProcessSmsCampaignJob::dispatch($campaignId)
-                    ->onQueue('sms-campaigns');
-            })
-            ->onQueue('sms-campaigns')
-            ->dispatch();
+            $campaign->save();
+        }, 3);
     }
 
     /**
-     * Recalculate campaign statistics after recipient processing finishes.
+     * Release the reservation only when the token matches.
+     */
+    private static function releaseBatchReservation(
+        string $campaignId,
+        string $token,
+        string $batchId
+    ): void {
+        DB::transaction(function () use (
+            $campaignId,
+            $token,
+            $batchId
+        ) {
+            $campaign = SmsCampaign::query()
+                ->lockForUpdate()
+                ->find($campaignId);
+
+            if (!$campaign) {
+                return;
+            }
+
+            if ($campaign->active_batch_token !== $token) {
+                Log::warning(
+                    'SMS campaign batch reservation was not released because token ownership did not match.',
+                    [
+                        'campaign_id' => $campaignId,
+                        'expected_batch_token' => $token,
+                        'current_batch_token' => $campaign->active_batch_token,
+                    ]
+                );
+
+                return;
+            }
+
+            /*
+             * If an ID is already attached, it must match the
+             * completing batch. A null ID is allowed because the
+             * callback can execute before attachBatchId().
+             */
+            if (
+                $campaign->active_batch_id !== null
+                && $campaign->active_batch_id !== $batchId
+            ) {
+                Log::warning(
+                    'SMS campaign batch reservation was not released because the batch ID did not match.',
+                    [
+                        'campaign_id' => $campaignId,
+                        'expected_batch_id' => $batchId,
+                        'current_batch_id' => $campaign->active_batch_id,
+                    ]
+                );
+
+                return;
+            }
+
+            $campaign->active_batch_token = null;
+            $campaign->active_batch_id = null;
+            $campaign->batch_dispatching_at = null;
+
+            $campaign->save();
+        }, 3);
+    }
+
+    /**
+     * Recalculate campaign statistics after all batches are processed.
      */
     private function finalizeCampaign(): void
     {
@@ -159,7 +577,11 @@ class ProcessSmsCampaignJob implements ShouldQueue
                 return;
             }
 
-            if ($campaign->status === SmsCampaign::STATUS_CANCELLED) {
+            if (
+                $campaign->status !== SmsCampaign::STATUS_PROCESSING
+                || $campaign->hasActiveBatch()
+                || !$campaign->isRecipientGenerationComplete()
+            ) {
                 return;
             }
 
@@ -167,28 +589,33 @@ class ProcessSmsCampaignJob implements ShouldQueue
                 ->where('campaign_id', $campaign->id)
                 ->selectRaw('COUNT(*) AS total_recipients')
                 ->selectRaw(
-                    "COUNT(*) FILTER (WHERE delivery_status = ?) AS total_queued",
+                    'COUNT(*) FILTER (WHERE delivery_status = ?) AS total_queued',
                     [SmsCampaignRecipient::STATUS_QUEUED]
                 )
                 ->selectRaw(
-                    "COUNT(*) FILTER (WHERE delivery_status = ?) AS total_sent",
+                    'COUNT(*) FILTER (WHERE delivery_status = ?) AS total_sent',
                     [SmsCampaignRecipient::STATUS_SENT]
                 )
                 ->selectRaw(
-                    "COUNT(*) FILTER (WHERE delivery_status = ?) AS total_failed",
-                    [SmsCampaignRecipient::STATUS_FAILED]
+                    'COUNT(*) FILTER (WHERE delivery_status IN (?, ?)) AS total_failed',
+                    [
+                        SmsCampaignRecipient::STATUS_FAILED,
+                        SmsCampaignRecipient::STATUS_REJECTED,
+                    ]
                 )
                 ->selectRaw(
-                    "COUNT(*) FILTER (WHERE delivery_status = ?) AS total_pending",
+                    'COUNT(*) FILTER (WHERE delivery_status = ?) AS total_pending',
                     [SmsCampaignRecipient::STATUS_PENDING]
                 )
                 ->first();
 
+            $totalPending = (int) $statistics->total_pending;
+            $totalQueued = (int) $statistics->total_queued;
+
             $campaign->total_recipients =
                 (int) $statistics->total_recipients;
 
-            $campaign->total_queued =
-                (int) $statistics->total_queued;
+            $campaign->total_queued = $totalQueued;
 
             $campaign->total_sent =
                 (int) $statistics->total_sent;
@@ -196,30 +623,49 @@ class ProcessSmsCampaignJob implements ShouldQueue
             $campaign->total_failed =
                 (int) $statistics->total_failed;
 
-            if (
-                (int) $statistics->total_pending > 0
-                || (int) $statistics->total_queued > 0
-            ) {
-                // Unprocessed or uncertain recipients remain.
+            /*
+             * PENDING recipients were not dispatched.
+             * QUEUED recipients have unresolved delivery outcomes.
+             *
+             * Neither condition should be reported as successful completion.
+             */
+            if ($totalPending > 0 || $totalQueued > 0) {
                 $campaign->status = SmsCampaign::STATUS_FAILED;
                 $campaign->failed_at = now();
                 $campaign->completed_at = null;
             } else {
+                /*
+                 * COMPLETED means processing has finished.
+                 * Individual delivery failures remain visible in statistics.
+                 */
                 $campaign->status = SmsCampaign::STATUS_COMPLETED;
                 $campaign->completed_at = now();
                 $campaign->failed_at = null;
             }
 
             $campaign->save();
+
+            Log::info(
+                'SMS campaign finalization completed.',
+                [
+                    'campaign_id' => $campaign->id,
+                    'status' => $campaign->status,
+                    'total_recipients' => $campaign->total_recipients,
+                    'total_queued' => $campaign->total_queued,
+                    'total_sent' => $campaign->total_sent,
+                    'total_failed' => $campaign->total_failed,
+                    'total_pending' => $totalPending,
+                ]
+            );
         }, 3);
     }
 
     /**
-     * Mark campaign as failed if recipient generation or dispatch fails.
+     * Mark a campaign as failed after an unrecoverable processing error.
      */
     private function failCampaign(Throwable $exception): void
     {
-        DB::transaction(function () use ($exception) {
+        DB::transaction(function () {
             $campaign = SmsCampaign::query()
                 ->lockForUpdate()
                 ->find($this->campaignId);
@@ -228,7 +674,20 @@ class ProcessSmsCampaignJob implements ShouldQueue
                 return;
             }
 
-            if ($campaign->status === SmsCampaign::STATUS_CANCELLED) {
+            if (in_array(
+                $campaign->status,
+                [
+                    SmsCampaign::STATUS_CANCELLED,
+                    SmsCampaign::STATUS_COMPLETED,
+                    SmsCampaign::STATUS_FAILED,
+                ],
+                true
+            )) {
+                return;
+            }
+
+            // Do not fail a campaign while a batch is reserved.
+            if ($campaign->hasActiveBatch()) {
                 return;
             }
 
@@ -239,9 +698,28 @@ class ProcessSmsCampaignJob implements ShouldQueue
             $campaign->save();
         }, 3);
 
-        Log::error('SMS campaign processing failed.', [
-            'campaign_id' => $this->campaignId,
-            'exception' => $exception->getMessage(),
-        ]);
+        Log::error(
+            'SMS campaign processing failed.',
+            [
+                'campaign_id' => $this->campaignId,
+                'exception' => $exception->getMessage(),
+            ]
+        );
+    }
+
+    /**
+     * Log permanent queue-level failures, including worker timeouts.
+     *
+     * Campaign recovery is handled by scheduled reconciliation.
+     */
+    public function failed(?Throwable $exception): void
+    {
+        Log::error(
+            'SMS campaign processing job permanently failed.',
+            [
+                'campaign_id' => $this->campaignId,
+                'exception' => $exception?->getMessage(),
+            ]
+        );
     }
 }

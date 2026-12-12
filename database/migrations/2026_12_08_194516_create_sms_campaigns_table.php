@@ -11,32 +11,62 @@ return new class extends Migration
         Schema::create('sms_campaigns', function (Blueprint $table) {
             $table->uuid('id')->primary();
 
+            /*
+            |--------------------------------------------------------------------------
+            | Campaign Ownership
+            |--------------------------------------------------------------------------
+            */
+
             $table->foreignUuid('annual_period_id')
                 ->constrained('annual_periods')
                 ->restrictOnDelete();
 
+            $table->foreignUuid('created_by')
+                ->nullable()
+                ->constrained('users')
+                ->nullOnDelete();
+
+            /*
+            |--------------------------------------------------------------------------
+            | Campaign Details
+            |--------------------------------------------------------------------------
+            */
+
             $table->string('title');
 
-            // Only supported campaign types.
             $table->enum('campaign_type', [
                 'PAYMENT_REMINDER',
                 'PENALTY_NOTICE',
             ]);
 
-            // Determines which annual traders receive the campaign.
             $table->enum('recipient_filter', [
                 'ALL',
                 'UNPAID',
             ])->default('UNPAID');
 
-            // Snapshot of the fully rendered multilingual SMS content.
-            // Historical messages remain unchanged if configuration changes.
             $table->text('message_body');
 
-            // NULL means send immediately.
+            /*
+            |--------------------------------------------------------------------------
+            | Notification Scheduling
+            |--------------------------------------------------------------------------
+            */
+
+            // Actual date and time the campaign should execute.
             $table->timestampTz('scheduled_at')->nullable();
 
-            // Campaign lifecycle.
+            // Notification rule that generated this campaign.
+            $table->unsignedBigInteger('notification_setting_id')->nullable();
+
+            // Configured daily sending time, e.g. 08:00.
+            $table->time('notification_scheduled_time')->nullable();
+
+            /*
+            |--------------------------------------------------------------------------
+            | Campaign Status
+            |--------------------------------------------------------------------------
+            */
+
             $table->enum('status', [
                 'DRAFT',
                 'SCHEDULED',
@@ -46,34 +76,69 @@ return new class extends Migration
                 'CANCELLED',
             ])->default('DRAFT');
 
-            // Campaign execution timestamps.
             $table->timestampTz('started_at')->nullable();
             $table->timestampTz('completed_at')->nullable();
             $table->timestampTz('failed_at')->nullable();
 
-            // Recipient generation lifecycle.
+            /*
+            |--------------------------------------------------------------------------
+            | Recipient Generation Tracking
+            |--------------------------------------------------------------------------
+            */
+
             $table->timestampTz('recipient_generation_started_at')
                 ->nullable();
 
             $table->timestampTz('recipients_generated_at')
                 ->nullable();
 
-            // Recipient and sending statistics.
+            // Identifies the worker generating campaign recipients.
+            $table->uuid('generation_lock_token')->nullable();
+
+            // Allows recovery after a generation worker crashes.
+            $table->timestampTz('generation_lock_expires_at')->nullable();
+
+            /*
+            |--------------------------------------------------------------------------
+            | Recipient Batch Reservation
+            |--------------------------------------------------------------------------
+            */
+
+            // Identifies the worker's active batch reservation.
+            $table->uuid('active_batch_token')->nullable();
+
+            // Identifies the actual Laravel job batch.
+            $table->string('active_batch_id')->nullable();
+
+            // Time at which the batch reservation was created.
+            $table->timestampTz('batch_dispatching_at')->nullable();
+
+            /*
+            |--------------------------------------------------------------------------
+            | Campaign Statistics
+            |--------------------------------------------------------------------------
+            */
+
             $table->unsignedInteger('total_recipients')->default(0);
             $table->unsignedInteger('total_queued')->default(0);
             $table->unsignedInteger('total_sent')->default(0);
             $table->unsignedInteger('total_failed')->default(0);
 
-            // Additional execution information.
+            /*
+            |--------------------------------------------------------------------------
+            | Additional Execution Metadata
+            |--------------------------------------------------------------------------
+            */
+
             $table->jsonb('settings')->nullable();
 
-            // Staff member who initiated the campaign, if applicable.
-            $table->foreignUuid('created_by')
-                ->nullable()
-                ->constrained('users')
-                ->nullOnDelete();
-
             $table->timestamps();
+
+            /*
+            |--------------------------------------------------------------------------
+            | Indexes
+            |--------------------------------------------------------------------------
+            */
 
             $table->index(
                 ['annual_period_id', 'campaign_type', 'status'],
@@ -83,6 +148,36 @@ return new class extends Migration
             $table->index(
                 ['status', 'scheduled_at'],
                 'campaign_status_scheduled_index'
+            );
+
+            $table->index(
+                'active_batch_token',
+                'campaign_active_batch_token_index'
+            );
+
+            $table->index(
+                'active_batch_id',
+                'campaign_active_batch_id_index'
+            );
+
+            $table->index(
+                'generation_lock_expires_at',
+                'campaign_generation_lock_expiry_index'
+            );
+
+            /*
+            |--------------------------------------------------------------------------
+            | Notification Schedule Uniqueness
+            |--------------------------------------------------------------------------
+            */
+
+            $table->unique(
+                [
+                    'annual_period_id',
+                    'notification_setting_id',
+                    'scheduled_at',
+                ],
+                'campaign_notification_schedule_unique'
             );
         });
     }

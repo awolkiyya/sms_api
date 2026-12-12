@@ -56,6 +56,10 @@ class NotificationSettingService
     public function create(array $data): SmsNotificationSetting
     {
         return DB::transaction(function () use ($data) {
+            $data['notification_times'] = array_values(
+                $data['notification_times']
+            );
+
             return SmsNotificationSetting::query()->create($data);
         });
     }
@@ -68,6 +72,12 @@ class NotificationSettingService
             $setting = SmsNotificationSetting::query()
                 ->lockForUpdate()
                 ->findOrFail($setting->id);
+
+            if (array_key_exists('notification_times', $data)) {
+                $data['notification_times'] = array_values(
+                    $data['notification_times']
+                );
+            }
 
             $setting->update($data);
 

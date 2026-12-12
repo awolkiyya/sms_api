@@ -13,6 +13,7 @@ class SmsNotificationSetting extends Model
         'notification_type',
         'timing_type',
         'days_offset',
+        'notification_times',
         'is_enabled',
         'sort_order',
     ];
@@ -21,6 +22,7 @@ class SmsNotificationSetting extends Model
     {
         return [
             'days_offset' => 'integer',
+            'notification_times' => 'array',
             'is_enabled' => 'boolean',
             'sort_order' => 'integer',
         ];

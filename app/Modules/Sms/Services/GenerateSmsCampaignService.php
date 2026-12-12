@@ -5,12 +5,14 @@ namespace App\Modules\Sms\Services;
 use App\Jobs\ProcessSmsCampaignJob;
 use App\Models\AnnualPeriod;
 use App\Models\SmsCampaign;
-use Illuminate\Support\Carbon;
+use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 class GenerateSmsCampaignService
 {
+    private const TIMEZONE = 'Africa/Addis_Ababa';
+
     /**
      * Generate a campaign for a due notification.
      *
@@ -38,15 +40,45 @@ class GenerateSmsCampaignService
         };
 
         $scheduledDateValue = $notification['scheduled_date'] ?? null;
+        $scheduledTime = $notification['scheduled_time'] ?? null;
 
-        if (!$scheduledDateValue) {
+        if (!$scheduledDateValue || !$scheduledTime) {
             throw new RuntimeException(
-                'Notification scheduled date is missing.'
+                'Notification scheduled date or time is missing.'
             );
         }
 
-        $scheduledDate = Carbon::parse($scheduledDateValue)
-            ->toDateString();
+        if (!preg_match(
+            '/^(?:[01]\d|2[0-3]):[0-5]\d$/',
+            $scheduledTime
+        )) {
+            throw new RuntimeException(
+                'Invalid notification scheduled time.'
+            );
+        }
+
+        $scheduledDate = Carbon::parse(
+            $scheduledDateValue,
+            self::TIMEZONE
+        )->toDateString();
+
+        $scheduledAt = Carbon::createFromFormat(
+            'Y-m-d H:i',
+            "{$scheduledDate} {$scheduledTime}",
+            self::TIMEZONE
+        );
+
+        if (
+            isset($notification['scheduled_at']) &&
+            Carbon::parse(
+                $notification['scheduled_at']
+            )->setTimezone(self::TIMEZONE)->format('Y-m-d H:i')
+                !== $scheduledAt->format('Y-m-d H:i')
+        ) {
+            throw new RuntimeException(
+                'Scheduled date, time, and datetime do not match.'
+            );
+        }
 
         $messageKey = match ($campaignType) {
             SmsCampaign::TYPE_PAYMENT_REMINDER => 'payment_reminder',
@@ -66,14 +98,15 @@ class GenerateSmsCampaignService
             $period,
             $setting,
             $scheduledDate,
+            $scheduledTime,
+            $scheduledAt,
             $messageBody,
             $campaignType,
-            $notificationType,
-            $notification
+            $notificationType
         ): bool {
             /*
-             * Lock the annual period to prevent concurrent scheduler
-             * executions from creating duplicate campaigns.
+             * Lock the annual period to serialize campaign generation
+             * for the same annual period.
              */
             $lockedPeriod = AnnualPeriod::query()
                 ->whereKey($period->id)
@@ -87,7 +120,8 @@ class GenerateSmsCampaignService
             }
 
             /*
-             * Check whether this exact notification was already generated.
+             * Check whether this exact notification execution
+             * has already generated a campaign.
              */
             $existingCampaign = SmsCampaign::query()
                 ->where('annual_period_id', $lockedPeriod->id)
@@ -100,6 +134,10 @@ class GenerateSmsCampaignService
                     'settings->scheduled_date',
                     $scheduledDate
                 )
+                ->where(
+                    'settings->scheduled_time',
+                    $scheduledTime
+                )
                 ->exists();
 
             if ($existingCampaign) {
@@ -111,14 +149,15 @@ class GenerateSmsCampaignService
                 SmsCampaign::TYPE_PENALTY_NOTICE => 'Penalty Notice',
             };
 
-            $campaign = SmsCampaign::create([
+            $campaign = SmsCampaign::query()->create([
                 'annual_period_id' => $lockedPeriod->id,
 
                 'title' => sprintf(
-                    '%s - %s - %s',
+                    '%s - %s - %s %s',
                     $campaignTitle,
                     $lockedPeriod->name,
-                    $scheduledDate
+                    $scheduledDate,
+                    $scheduledTime
                 ),
 
                 'campaign_type' => $campaignType,
@@ -127,18 +166,18 @@ class GenerateSmsCampaignService
 
                 'message_body' => $messageBody,
 
-                'scheduled_at' => now(),
+                'scheduled_at' => $scheduledAt,
 
                 'status' => SmsCampaign::STATUS_SCHEDULED,
 
                 'settings' => [
                     'notification_setting_id' => (string) $setting->id,
                     'notification_type' => $notificationType,
-                    'timing_type' => $notification['timing_type']
-                        ?? $setting->timing_type,
-                    'days_offset' => $notification['days_offset']
-                        ?? $setting->days_offset,
+                    'timing_type' => $setting->timing_type,
+                    'days_offset' => $setting->days_offset,
                     'scheduled_date' => $scheduledDate,
+                    'scheduled_time' => $scheduledTime,
+                    'scheduled_at' => $scheduledAt->toIso8601String(),
                 ],
 
                 'created_by' => null,

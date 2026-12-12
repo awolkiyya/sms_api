@@ -14,7 +14,7 @@ class SmsCampaignRecipientSelectionService
      * Build the eligible annual trader query.
      *
      * The query is not executed here. The caller processes
-     * the results in bounded chunks.
+     * the results in bounded chunks using chunkById().
      */
     public function select(SmsCampaign $campaign): Builder
     {
@@ -23,6 +23,15 @@ class SmsCampaignRecipientSelectionService
         if (!$campaign->annualPeriod) {
             throw new RuntimeException(
                 'The campaign does not have a valid annual period.'
+            );
+        }
+
+        if (
+            (string) $campaign->annualPeriod->id
+            !== (string) $campaign->annual_period_id
+        ) {
+            throw new RuntimeException(
+                'The campaign annual period relationship is inconsistent.'
             );
         }
 
@@ -47,6 +56,7 @@ class SmsCampaignRecipientSelectionService
      * Eligibility:
      * - Belongs to the campaign's annual period.
      * - Has UNPAID payment status.
+     * - Has an associated trader.
      * - Has a non-empty phone number.
      *
      * Registration status is intentionally ignored.
@@ -84,7 +94,7 @@ class SmsCampaignRecipientSelectionService
                 'payment_status',
                 AnnualTrader::PAYMENT_UNPAID
             )
-            ->whereHas('trader', function (Builder $query) {
+            ->whereHas('trader', function ($query) {
                 $query->whereNotNull('phone_number')
                     ->whereRaw("TRIM(phone_number) <> ''");
             })

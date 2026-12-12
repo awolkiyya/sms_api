@@ -5,12 +5,16 @@ namespace App\Modules\Sms\Services;
 use App\Models\SmsCampaign;
 use App\Models\SmsCampaignRecipient;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
+use Throwable;
 
 class SmsCampaignRecipientCreationService
 {
     private const CHUNK_SIZE = 1000;
+
+    private const GENERATION_LOCK_MINUTES = 30;
 
     public function __construct(
         protected SmsCampaignRecipientSelectionService $recipientSelectionService
@@ -19,111 +23,273 @@ class SmsCampaignRecipientCreationService
     /**
      * Generate campaign recipients in bounded chunks.
      *
-     * Returns the total number of recipients belonging to the campaign.
+     * Returns:
+     * - int: Total recipients when generation is complete.
+     * - null: Another worker currently owns generation.
      */
-    public function create(SmsCampaign $campaign): int
+    public function create(SmsCampaign $campaign): ?int
     {
-        $campaign = DB::transaction(function () use ($campaign) {
-            $lockedCampaign = SmsCampaign::query()
-                ->lockForUpdate()
-                ->findOrFail($campaign->id);
+        $campaignId = (string) $campaign->id;
 
-            if ($lockedCampaign->status !== SmsCampaign::STATUS_PROCESSING) {
+        $lock = $this->acquireGenerationLock($campaignId);
+
+        if ($lock['completed']) {
+            return $lock['total'];
+        }
+
+        if ($lock['busy']) {
+            return null;
+        }
+
+        $lockToken = $lock['token'];
+
+        try {
+            $campaign = SmsCampaign::query()
+                ->findOrFail($campaignId);
+
+            $query = $this->recipientSelectionService->select($campaign);
+
+            $query->chunkById(
+                self::CHUNK_SIZE,
+                function ($annualTraders) use ($campaignId, $lockToken) {
+                    // Confirm ownership before processing each chunk.
+                    $this->renewGenerationLock(
+                        $campaignId,
+                        $lockToken
+                    );
+
+                    $now = now();
+                    $records = [];
+
+                    foreach ($annualTraders as $annualTrader) {
+                        $trader = $annualTrader->trader;
+
+                        if (
+                            !$trader
+                            || blank($trader->phone_number)
+                        ) {
+                            continue;
+                        }
+
+                        $records[] = [
+                            'id' => (string) Str::uuid(),
+                            'campaign_id' => $campaignId,
+                            'annual_trader_id' => $annualTrader->id,
+                            'phone_number_snapshot' => trim(
+                                $trader->phone_number
+                            ),
+                            'delivery_status' => SmsCampaignRecipient::STATUS_PENDING,
+                            'provider_message_id' => null,
+                            'error_message' => null,
+                            'provider_response' => null,
+                            'queued_at' => null,
+                            'last_attempted_at' => null,
+                            'sent_at' => null,
+                            'failed_at' => null,
+                            'attempts' => 0,
+                            'created_at' => $now,
+                            'updated_at' => $now,
+                        ];
+                    }
+
+                    if ($records !== []) {
+                        DB::table('sms_campaign_recipients')
+                            ->insertOrIgnore($records);
+                    }
+
+                    // Renew after processing the chunk.
+                    $this->renewGenerationLock(
+                        $campaignId,
+                        $lockToken
+                    );
+                },
+                'id',
+                'id'
+            );
+
+            return $this->finalizeGeneration(
+                $campaignId,
+                $lockToken
+            );
+        } catch (Throwable $exception) {
+            try {
+                $this->releaseGenerationLock(
+                    $campaignId,
+                    $lockToken
+                );
+            } catch (Throwable $releaseException) {
+                // Do not hide the original generation exception.
+                Log::error(
+                    'Failed to release SMS campaign recipient generation lock.',
+                    [
+                        'campaign_id' => $campaignId,
+                        'lock_token' => $lockToken,
+                        'release_exception' => $releaseException->getMessage(),
+                    ]
+                );
+
+                report($releaseException);
+            }
+
+            throw $exception;
+        }
+    }
+
+    /**
+     * Acquire the recipient-generation lease.
+     */
+    private function acquireGenerationLock(string $campaignId): array
+    {
+        return DB::transaction(function () use ($campaignId) {
+            $campaign = SmsCampaign::query()
+                ->lockForUpdate()
+                ->findOrFail($campaignId);
+
+            if ($campaign->status !== SmsCampaign::STATUS_PROCESSING) {
                 throw new RuntimeException(
                     'Recipients can only be generated for a processing campaign.'
                 );
             }
 
-            // Generation has already completed successfully.
-            if ($lockedCampaign->recipients_generated_at !== null) {
-                return null;
+            // Another worker may have completed generation already.
+            if ($campaign->recipients_generated_at !== null) {
+                return [
+                    'completed' => true,
+                    'busy' => false,
+                    'total' => (int) $campaign->total_recipients,
+                ];
             }
 
-            // Record the beginning of recipient generation.
-            if ($lockedCampaign->recipient_generation_started_at === null) {
-                $lockedCampaign->recipient_generation_started_at = now();
-                $lockedCampaign->save();
+            // Do not take over an active generation lease.
+            if ($campaign->hasGenerationLock()) {
+                return [
+                    'completed' => false,
+                    'busy' => true,
+                    'token' => null,
+                ];
             }
 
-            return $lockedCampaign;
-        });
+            $token = (string) Str::uuid();
 
-        // Another execution may have already completed generation.
-        if ($campaign === null) {
-            return SmsCampaignRecipient::query()
-                ->where('campaign_id', $campaign->id)
-                ->count();
-        }
+            $campaign->generation_lock_token = $token;
+            $campaign->generation_lock_expires_at = now()->addMinutes(
+                self::GENERATION_LOCK_MINUTES
+            );
 
-        $query = $this->recipientSelectionService->select($campaign);
+            $campaign->recipient_generation_started_at ??= now();
 
-        $query->chunkById(
-            self::CHUNK_SIZE,
-            function ($annualTraders) use ($campaign) {
-                $now = now();
+            $campaign->save();
 
-                $records = [];
+            return [
+                'completed' => false,
+                'busy' => false,
+                'token' => $token,
+            ];
+        }, 3);
+    }
 
-                foreach ($annualTraders as $annualTrader) {
-                    $trader = $annualTrader->trader;
-
-                    if (!$trader || blank($trader->phone_number)) {
-                        continue;
-                    }
-
-                    $records[] = [
-                        'id' => (string) Str::uuid(),
-                        'campaign_id' => $campaign->id,
-                        'annual_trader_id' => $annualTrader->id,
-                        'phone_number_snapshot' => trim(
-                            $trader->phone_number
-                        ),
-                        'delivery_status' => SmsCampaignRecipient::STATUS_PENDING,
-                        'provider_message_id' => null,
-                        'error_message' => null,
-                        'provider_response' => null,
-                        'queued_at' => null,
-                        'last_attempted_at' => null,
-                        'sent_at' => null,
-                        'failed_at' => null,
-                        'attempts' => 0,
-                        'created_at' => $now,
-                        'updated_at' => $now,
-                    ];
-                }
-
-                if ($records !== []) {
-                    DB::table('sms_campaign_recipients')
-                        ->insertOrIgnore($records);
-                }
-            },
-            'id',
-            'id'
-        );
-
-        // Finalize generation only after every eligible chunk has been processed.
-        return DB::transaction(function () use ($campaign) {
-            $lockedCampaign = SmsCampaign::query()
+    /**
+     * Verify lease ownership and renew its expiry.
+     */
+    private function renewGenerationLock(
+        string $campaignId,
+        string $lockToken
+    ): void {
+        DB::transaction(function () use ($campaignId, $lockToken) {
+            $campaign = SmsCampaign::query()
                 ->lockForUpdate()
-                ->findOrFail($campaign->id);
+                ->findOrFail($campaignId);
 
-            if ($lockedCampaign->status !== SmsCampaign::STATUS_PROCESSING) {
+            if ($campaign->status !== SmsCampaign::STATUS_PROCESSING) {
                 throw new RuntimeException(
-                    'The campaign is no longer processing. Recipient generation was not finalized.'
+                    'Campaign is no longer processing.'
                 );
             }
 
-            if ($lockedCampaign->recipients_generated_at === null) {
-                $totalRecipients = SmsCampaignRecipient::query()
-                    ->where('campaign_id', $lockedCampaign->id)
-                    ->count();
-
-                $lockedCampaign->total_recipients = $totalRecipients;
-                $lockedCampaign->recipients_generated_at = now();
-                $lockedCampaign->save();
+            if (
+                $campaign->generation_lock_token !== $lockToken
+                || $campaign->generation_lock_expires_at === null
+                || $campaign->generation_lock_expires_at->isPast()
+            ) {
+                throw new RuntimeException(
+                    'Recipient generation lease ownership was lost or expired.'
+                );
             }
 
-            return (int) $lockedCampaign->total_recipients;
-        });
+            $campaign->generation_lock_expires_at = now()->addMinutes(
+                self::GENERATION_LOCK_MINUTES
+            );
+
+            $campaign->save();
+        }, 3);
+    }
+
+    /**
+     * Finalize generation while this worker still owns the lease.
+     */
+    private function finalizeGeneration(
+        string $campaignId,
+        string $lockToken
+    ): int {
+        return DB::transaction(function () use ($campaignId, $lockToken) {
+            $campaign = SmsCampaign::query()
+                ->lockForUpdate()
+                ->findOrFail($campaignId);
+
+            if ($campaign->status !== SmsCampaign::STATUS_PROCESSING) {
+                throw new RuntimeException(
+                    'Campaign is no longer processing. Generation was not finalized.'
+                );
+            }
+
+            if (
+                $campaign->generation_lock_token !== $lockToken
+                || $campaign->generation_lock_expires_at === null
+                || $campaign->generation_lock_expires_at->isPast()
+            ) {
+                throw new RuntimeException(
+                    'Generation lease ownership was lost before finalization.'
+                );
+            }
+
+            $totalRecipients = SmsCampaignRecipient::query()
+                ->where('campaign_id', $campaign->id)
+                ->count();
+
+            $campaign->total_recipients = $totalRecipients;
+            $campaign->recipients_generated_at = now();
+            $campaign->generation_lock_token = null;
+            $campaign->generation_lock_expires_at = null;
+
+            $campaign->save();
+
+            return $totalRecipients;
+        }, 3);
+    }
+
+    /**
+     * Release only the lease owned by this worker.
+     */
+    private function releaseGenerationLock(
+        string $campaignId,
+        string $lockToken
+    ): void {
+        DB::transaction(function () use ($campaignId, $lockToken) {
+            $campaign = SmsCampaign::query()
+                ->lockForUpdate()
+                ->find($campaignId);
+
+            if (
+                !$campaign
+                || $campaign->generation_lock_token !== $lockToken
+            ) {
+                return;
+            }
+
+            $campaign->generation_lock_token = null;
+            $campaign->generation_lock_expires_at = null;
+
+            $campaign->save();
+        }, 3);
     }
 }

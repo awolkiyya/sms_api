@@ -2,18 +2,19 @@
 
 namespace App\Providers;
 
+use App\Contracts\SmsGatewayInterface;
 use App\Models\User;
-
+use App\Modules\Sms\Gateways\DaguSmsGateway;
+use App\Modules\Sms\Gateways\SimulatedSmsGateway;
 use App\Policies\UserPolicy;
-
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Schema;
-use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -22,7 +23,39 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        /*
+        |--------------------------------------------------------------------------
+        | SMS Gateway Binding
+        |--------------------------------------------------------------------------
+        |
+        | Select the SMS gateway using SMS_DRIVER in the environment.
+        |
+        | Supported drivers:
+        | - dagu       : Sends actual SMS through Dagu.
+        | - simulation : Simulates SMS gateway responses.
+        |
+        */
+
+        $this->app->bind(
+            SmsGatewayInterface::class,
+            function ($app): SmsGatewayInterface {
+
+                return match (config('sms.gateway.driver')) {
+
+                    'dagu' => $app->make(DaguSmsGateway::class),
+
+                    'simulation' => $app->make(
+                        SimulatedSmsGateway::class
+                    ),
+
+                    default => throw new InvalidArgumentException(
+                        'Unsupported SMS driver: '
+                        . config('sms.gateway.driver')
+                    ),
+
+                };
+            }
+        );
     }
 
     /**
@@ -31,7 +64,6 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         Schema::defaultStringLength(191);
-
 
         /*
         |--------------------------------------------------------------------------

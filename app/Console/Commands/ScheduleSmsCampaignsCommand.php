@@ -10,14 +10,8 @@ use Throwable;
 
 class ScheduleSmsCampaignsCommand extends Command
 {
-    /**
-     * Artisan command signature.
-     */
     protected $signature = 'sms:schedule-campaigns';
 
-    /**
-     * Command description.
-     */
     protected $description = 'Generate SMS campaigns for due notification schedules.';
 
     public function __construct(
@@ -27,9 +21,6 @@ class ScheduleSmsCampaignsCommand extends Command
         parent::__construct();
     }
 
-    /**
-     * Execute the command.
-     */
     public function handle(): int
     {
         $this->info('Checking due SMS notification schedules...');
@@ -49,6 +40,9 @@ class ScheduleSmsCampaignsCommand extends Command
             $failed = 0;
 
             foreach ($notifications as $notification) {
+                $period = $notification['annual_period'];
+                $setting = $notification['setting'];
+
                 try {
                     $created = $this->campaignGenerator
                         ->generate($notification);
@@ -58,14 +52,25 @@ class ScheduleSmsCampaignsCommand extends Command
 
                         $this->line(
                             sprintf(
-                                'Campaign generated: %s | Period: %s | Date: %s',
+                                'Campaign generated: %s | Period: %s | Date: %s | Time: %s',
                                 $notification['notification_type'],
-                                $notification['annual_period']->name,
-                                $notification['scheduled_date']
+                                $period->name,
+                                $notification['scheduled_date'],
+                                $notification['scheduled_time']
                             )
                         );
                     } else {
                         $skipped++;
+
+                        $this->line(
+                            sprintf(
+                                'Skipped: %s | Period: %s | Date: %s | Time: %s',
+                                $notification['notification_type'],
+                                $period->name,
+                                $notification['scheduled_date'],
+                                $notification['scheduled_time']
+                            )
+                        );
                     }
                 } catch (Throwable $exception) {
                     $failed++;
@@ -73,19 +78,23 @@ class ScheduleSmsCampaignsCommand extends Command
                     Log::error(
                         'Failed to generate scheduled SMS campaign.',
                         [
-                            'annual_period_id' => $notification['annual_period']->id,
+                            'annual_period_id' => $period->id,
                             'notification_type' => $notification['notification_type'],
                             'scheduled_date' => $notification['scheduled_date'],
-                            'setting_id' => $notification['setting']->id,
+                            'scheduled_time' => $notification['scheduled_time'],
+                            'scheduled_at' => $notification['scheduled_at'] ?? null,
+                            'setting_id' => $setting->id,
                             'exception' => $exception->getMessage(),
                         ]
                     );
 
                     $this->error(
                         sprintf(
-                            'Failed: %s | Period: %s | %s',
+                            'Failed: %s | Period: %s | Date: %s | Time: %s | Error: %s',
                             $notification['notification_type'],
-                            $notification['annual_period']->name,
+                            $period->name,
+                            $notification['scheduled_date'],
+                            $notification['scheduled_time'],
                             $exception->getMessage()
                         )
                     );
@@ -100,10 +109,12 @@ class ScheduleSmsCampaignsCommand extends Command
                     ['Generated', $generated],
                     ['Skipped', $skipped],
                     ['Failed', $failed],
+                    ['Total due', $notifications->count()],
                 ]
             );
 
             Log::info('SMS campaign scheduling completed.', [
+                'total_due' => $notifications->count(),
                 'generated' => $generated,
                 'skipped' => $skipped,
                 'failed' => $failed,
@@ -112,6 +123,7 @@ class ScheduleSmsCampaignsCommand extends Command
             return $failed > 0
                 ? self::FAILURE
                 : self::SUCCESS;
+
         } catch (Throwable $exception) {
             Log::critical(
                 'SMS campaign scheduling command failed.',
