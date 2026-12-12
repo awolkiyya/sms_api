@@ -1,4 +1,3 @@
-
 services:
   # ==================================================
   # TRADE SMS POSTGRESQL DATABASE
@@ -146,10 +145,12 @@ services:
       - php
       - artisan
       - queue:work
+      - --queue=imports,sms-campaigns,default
       - --sleep=3
       - --tries=3
       - --timeout=300
       - --max-time=3600
+      - -v
 
     volumes:
       - laravel-storage:/var/www/html/storage
