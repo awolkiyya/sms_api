@@ -159,7 +159,7 @@ services:
       - laravel-storage:/var/www/html/storage:ro
 
     networks:
-      - adama-api-network
+      - adama-trade-sms-api-network
 
     healthcheck:
       test:
@@ -183,12 +183,13 @@ services:
         max-file: "5"
 
   # ==================================================
-  # LARAVEL QUEUE WORKER
+  # LARAVEL QUEUE WORKERS
   # ==================================================
   queue:
     image: adama-trade-sms-api:production
 
-    container_name: adama-trade-sms-queue
+    # No fixed container_name: required for scaling.
+
     restart: unless-stopped
 
     env_file:
@@ -226,9 +227,9 @@ services:
         condition: service_healthy
 
     networks:
-      - adama-api-network
+      - adama-trade-sms-api-network
 
-    stop_grace_period: 5m
+    stop_grace_period: 65m
 
     logging:
       driver: json-file
@@ -273,7 +274,7 @@ services:
         condition: service_healthy
 
     networks:
-      - adama-api-network
+      - adama-trade-sms-api-network
 
     stop_grace_period: 30s
 
@@ -300,6 +301,6 @@ volumes:
 # NETWORK
 # ==================================================
 networks:
-  adama-api-network:
+  adama-trade-sms-api-network:
     name: adama-trade-sms-api-network
     driver: bridge
