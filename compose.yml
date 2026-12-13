@@ -159,7 +159,7 @@ services:
       - laravel-storage:/var/www/html/storage:ro
 
     networks:
-      - adama-trade-sms-api-network
+      - adama-api-network
 
     healthcheck:
       test:
@@ -227,7 +227,7 @@ services:
         condition: service_healthy
 
     networks:
-      - adama-trade-sms-api-network
+      - adama-api-network
 
     stop_grace_period: 65m
 
@@ -274,7 +274,7 @@ services:
         condition: service_healthy
 
     networks:
-      - adama-trade-sms-api-network
+      - adama-api-network
 
     stop_grace_period: 30s
 
@@ -301,6 +301,6 @@ volumes:
 # NETWORK
 # ==================================================
 networks:
-  adama-trade-sms-api-network:
+  adama-api-network:
     name: adama-trade-sms-api-network
     driver: bridge
