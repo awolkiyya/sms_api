@@ -6,6 +6,7 @@ use App\Models\AnnualTrader;
 use App\Models\Trader;
 use Illuminate\Contracts\Pagination\CursorPaginator;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Arr;
 
 class TraderService
 {
@@ -51,14 +52,17 @@ class TraderService
             100
         );
 
-        // Add a unique tie-breaker for deterministic cursor pagination.
+        // Deterministic ordering for cursor pagination.
         $query->orderBy($sortBy, $sortDirection);
 
         if ($sortBy !== 'id') {
             $query->orderBy('id', $sortDirection);
         }
 
-        return $query->cursorPaginate($perPage);
+        // Preserve filters in generated next/previous page URLs.
+        return $query
+            ->cursorPaginate($perPage)
+            ->appends(Arr::except($filters, ['cursor']));
     }
 
     /**
