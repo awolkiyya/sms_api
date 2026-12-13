@@ -21,6 +21,13 @@ class TraderResource extends JsonResource
 
             'phone_number' => $this->phone_number,
 
+            // Trader location information
+            'city' => $this->city,
+
+            'subcity' => $this->subcity,
+
+            'wereda' => $this->wereda,
+
             'last_imported_at' => $this->last_imported_at,
 
             'created_at' => $this->created_at,
