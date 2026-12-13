@@ -7,7 +7,6 @@ use Illuminate\Database\Eloquent\Builder;
 use Maatwebsite\Excel\Concerns\FromQuery;
 use Maatwebsite\Excel\Concerns\WithColumnFormatting;
 use Maatwebsite\Excel\Concerns\WithColumnWidths;
-use Maatwebsite\Excel\Concerns\WithCustomStartCell;
 use Maatwebsite\Excel\Concerns\WithHeadings;
 use Maatwebsite\Excel\Concerns\WithMapping;
 use Maatwebsite\Excel\Concerns\WithStyles;
@@ -38,11 +37,15 @@ class TradersExport implements
     ) {}
 
     /**
-     * Build trader export query.
+     * Build the trader export query.
      *
      * Exports master trader records only.
-     * Supports global search across trader information
-     * and registered business locations.
+     *
+     * Supports:
+     * - Global search across trader information.
+     * - Individual city, subcity and wereda filters.
+     *
+     * Uses database chunking through FromQuery.
      */
     public function query(): Builder
     {
@@ -59,6 +62,12 @@ class TradersExport implements
                 'last_imported_at',
             ]);
 
+        /*
+        |--------------------------------------------------------------------------
+        | Global Search
+        |--------------------------------------------------------------------------
+        */
+
         $search = trim($this->filters['search'] ?? '');
 
         if ($search !== '') {
@@ -74,13 +83,40 @@ class TradersExport implements
             });
         }
 
+        /*
+        |--------------------------------------------------------------------------
+        | Location Filters
+        |--------------------------------------------------------------------------
+        |
+        | Multiple location filters are combined using AND conditions.
+        |
+        */
+
+        foreach (['city', 'subcity', 'wereda'] as $field) {
+            $value = trim($this->filters[$field] ?? '');
+
+            if ($value !== '') {
+                $query->where(
+                    $field,
+                    'ILIKE',
+                    "%{$value}%"
+                );
+            }
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Stable Export Ordering
+        |--------------------------------------------------------------------------
+        */
+
         return $query
             ->orderBy('business_name')
             ->orderBy('id');
     }
 
     /**
-     * Define Excel column headings.
+     * Define export column headings.
      */
     public function headings(): array
     {
@@ -98,7 +134,7 @@ class TradersExport implements
     }
 
     /**
-     * Map trader records into Excel rows.
+     * Map trader records into export rows.
      */
     public function map($trader): array
     {
@@ -116,10 +152,10 @@ class TradersExport implements
     }
 
     /**
-     * Format identifier columns as text.
+     * Format identifier columns as text in Excel.
      *
-     * This preserves leading zeros and prevents
-     * Excel from converting identifiers into numbers.
+     * Prevents Excel from converting identifiers
+     * into numeric values.
      */
     public function columnFormats(): array
     {
@@ -153,22 +189,20 @@ class TradersExport implements
      */
     public function styles(Worksheet $sheet): array
     {
-        // Freeze column headings.
+        // Freeze the header row.
         $sheet->freezePane('A2');
 
-        // Enable filtering on all exported columns.
+        // Enable filtering.
         $sheet->setAutoFilter(
-            'A1:' . $sheet->getHighestColumn() . '1'
+            'A1:I1'
         );
 
-        // Vertically center all cells.
-        $sheet->getStyle(
-            'A:I'
-        )->getAlignment()->setVertical(
-            Alignment::VERTICAL_CENTER
-        );
+        // Vertically center exported cells.
+        $sheet->getStyle('A:I')
+            ->getAlignment()
+            ->setVertical(Alignment::VERTICAL_CENTER);
 
-        // Professional header formatting.
+        // Style the header row.
         $sheet->getStyle('A1:I1')->applyFromArray([
             'font' => [
                 'bold' => true,
@@ -177,17 +211,20 @@ class TradersExport implements
                     'rgb' => 'FFFFFF',
                 ],
             ],
+
             'fill' => [
                 'fillType' => Fill::FILL_SOLID,
                 'startColor' => [
                     'rgb' => '123C30',
                 ],
             ],
+
             'alignment' => [
                 'horizontal' => Alignment::HORIZONTAL_CENTER,
                 'vertical' => Alignment::VERTICAL_CENTER,
                 'wrapText' => true,
             ],
+
             'borders' => [
                 'bottom' => [
                     'borderStyle' => Border::BORDER_MEDIUM,
@@ -198,10 +235,10 @@ class TradersExport implements
             ],
         ]);
 
-        // Set header row height.
+        // Header height.
         $sheet->getRowDimension(1)->setRowHeight(28);
 
-        // Center sequential number column.
+        // Center sequential numbers.
         $sheet->getStyle('A:A')
             ->getAlignment()
             ->setHorizontal(Alignment::HORIZONTAL_CENTER);

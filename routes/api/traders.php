@@ -11,43 +11,19 @@ use Illuminate\Support\Facades\Route;
 |
 | Base URL: /api/v1/traders
 |
-| Authenticated:
-|   GET /              List traders
-|   GET /export        Export traders
-|   GET /{trader}      View trader details
-|
-| Export query parameters:
-|   city (optional)
-|   subcity (optional)
-|   wereda (optional)
-|   search (optional)
-|   format (optional: xlsx, csv)
-|
-| Authentication:
-|   Laravel Session + Sanctum Stateful API
+| Authentication is inherited from routes/api.php.
 |
 */
 
 Route::prefix('traders')
     ->name('traders.')
-    ->middleware('auth:sanctum')
     ->group(function () {
 
-        /*
-        |--------------------------------------------------------------------------
-        | TRADER EXPORT
-        |--------------------------------------------------------------------------
-        */
-
+        // Export traders
         Route::get('/export', [TraderExportController::class, 'export'])
             ->name('export');
 
-        /*
-        |--------------------------------------------------------------------------
-        | TRADER LISTING AND DETAILS
-        |--------------------------------------------------------------------------
-        */
-
+        // List and view traders
         Route::controller(TraderController::class)->group(function () {
 
             Route::get('/', 'index')
