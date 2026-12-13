@@ -1,10 +1,9 @@
 services:
   # ==================================================
-  # TRADE SMS POSTGRESQL DATABASE
+  # POSTGRESQL DATABASE
   # ==================================================
   postgres-db:
     image: postgres:16-alpine
-
     container_name: adama-trade-sms-db
     restart: unless-stopped
 
@@ -28,7 +27,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 15s
+      start_period: 20s
+
+    stop_grace_period: 1m
 
     logging:
       driver: json-file
@@ -37,7 +38,7 @@ services:
         max-file: "5"
 
   # ==================================================
-  # LARAVEL APPLICATION
+  # LARAVEL PHP-FPM APPLICATION
   # ==================================================
   app:
     image: adama-trade-sms-api:production
@@ -55,6 +56,7 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
+      DB_CONNECTION: pgsql
       DB_HOST: postgres-db
       DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
@@ -69,6 +71,17 @@ services:
       postgres-db:
         condition: service_healthy
 
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - php-fpm -t >/dev/null 2>&1
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+    stop_grace_period: 30s
+
     networks:
       - adama-api-network
 
@@ -79,7 +92,7 @@ services:
         max-file: "5"
 
   # ==================================================
-  # NGINX
+  # NGINX WEB SERVER
   # ==================================================
   nginx:
     image: adama-trade-sms-nginx:production
@@ -93,7 +106,7 @@ services:
 
     depends_on:
       app:
-        condition: service_started
+        condition: service_healthy
 
     ports:
       - "8080:80"
@@ -111,10 +124,13 @@ services:
         - -q
         - -O
         - /dev/null
-        - http://127.0.0.1/health
+        - http://127.0.0.1/up
       interval: 30s
       timeout: 10s
       retries: 3
+      start_period: 20s
+
+    stop_grace_period: 30s
 
     logging:
       driver: json-file
@@ -123,7 +139,7 @@ services:
         max-file: "5"
 
   # ==================================================
-  # QUEUE WORKER
+  # LARAVEL QUEUE WORKER
   # ==================================================
   queue:
     image: adama-trade-sms-api:production
@@ -137,6 +153,7 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
+      DB_CONNECTION: pgsql
       DB_HOST: postgres-db
       DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
@@ -185,6 +202,7 @@ services:
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
+      DB_CONNECTION: pgsql
       DB_HOST: postgres-db
       DB_PORT: "5432"
       TZ: Africa/Addis_Ababa
@@ -204,6 +222,8 @@ services:
     networks:
       - adama-api-network
 
+    stop_grace_period: 30s
+
     logging:
       driver: json-file
       options:
@@ -221,7 +241,7 @@ volumes:
     name: adama-trade-sms-postgres-data
 
 # ==================================================
-# NETWORKS
+# NETWORK
 # ==================================================
 networks:
   adama-api-network:
