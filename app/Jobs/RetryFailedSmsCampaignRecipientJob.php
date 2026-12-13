@@ -27,7 +27,7 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
     use Queueable;
     use SerializesModels;
 
-    public int $timeout = 120;
+    public int $timeout = 600;
 
     public int $tries = 1;
 

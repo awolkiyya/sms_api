@@ -24,7 +24,7 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
     use Queueable;
     use SerializesModels;
 
-    public int $timeout = 45;
+    public int $timeout = 60;
 
     public int $tries = 1;
 
