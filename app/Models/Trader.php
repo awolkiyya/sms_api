@@ -24,6 +24,12 @@ class Trader extends Model
         'business_name',
         'owner_name',
         'phone_number',
+
+        // Business location
+        'city',
+        'subcity',
+        'wereda',
+
         'last_imported_at',
     ];
 

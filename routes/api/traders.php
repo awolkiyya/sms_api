@@ -1,6 +1,7 @@
 <?php
 
 use App\Modules\Trader\Controllers\TraderController;
+use App\Modules\Trader\Controllers\TraderExportController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -11,40 +12,50 @@ use Illuminate\Support\Facades\Route;
 | Base URL: /api/v1/traders
 |
 | Authenticated:
-|   GET    /traders
-|   GET    /traders/{trader}
+|   GET /              List traders
+|   GET /export        Export traders
+|   GET /{trader}      View trader details
 |
-| Features:
-|   - Paginated trader listing
-|   - Search by TIN, business name, owner name, and phone number
-|   - Filter by annual period
-|   - Filter by payment status
-|   - Filter by annual registration status
-|   - View trader details and annual payment history
-|
-| Data Management:
-|   Trader records are created and updated exclusively through
-|   official Trade Office imports.
+| Export query parameters:
+|   city (optional)
+|   subcity (optional)
+|   wereda (optional)
+|   search (optional)
+|   format (optional: xlsx, csv)
 |
 | Authentication:
 |   Laravel Session + Sanctum Stateful API
 |
 */
 
-Route::middleware('auth:sanctum')->group(function () {
+Route::prefix('traders')
+    ->name('traders.')
+    ->middleware('auth:sanctum')
+    ->group(function () {
 
-    /*
-    |--------------------------------------------------------------------------
-    | TRADER LISTING AND DETAILS
-    |--------------------------------------------------------------------------
-    */
+        /*
+        |--------------------------------------------------------------------------
+        | TRADER EXPORT
+        |--------------------------------------------------------------------------
+        */
 
-    Route::apiResource(
-        'traders',
-        TraderController::class
-    )->only([
-        'index',
-        'show',
-    ]);
+        Route::get('/export', [TraderExportController::class, 'export'])
+            ->name('export');
 
-});
+        /*
+        |--------------------------------------------------------------------------
+        | TRADER LISTING AND DETAILS
+        |--------------------------------------------------------------------------
+        */
+
+        Route::controller(TraderController::class)->group(function () {
+
+            Route::get('/', 'index')
+                ->name('index');
+
+            Route::get('/{trader}', 'show')
+                ->name('show');
+
+        });
+
+    });

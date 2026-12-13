@@ -11,10 +11,10 @@ use Illuminate\Support\Arr;
 class TraderService
 {
     /**
-     * Paginate traders with optional filters.
+     * Paginate traders with optional search and annual filters.
      *
-     * Uses cursor pagination to avoid expensive OFFSET queries
-     * when navigating large trader datasets.
+     * Uses cursor pagination to efficiently navigate
+     * large trader datasets.
      */
     public function paginate(array $filters = []): CursorPaginator
     {
@@ -29,6 +29,9 @@ class TraderService
             'business_name',
             'owner_name',
             'phone_number',
+            'city',
+            'subcity',
+            'wereda',
             'last_imported_at',
             'created_at',
         ];
@@ -55,11 +58,12 @@ class TraderService
         // Deterministic ordering for cursor pagination.
         $query->orderBy($sortBy, $sortDirection);
 
+        // Add a unique secondary column to ensure stable pagination.
         if ($sortBy !== 'id') {
             $query->orderBy('id', $sortDirection);
         }
 
-        // Preserve filters in generated next/previous page URLs.
+        // Preserve filters in generated pagination URLs.
         return $query
             ->cursorPaginate($perPage)
             ->appends(Arr::except($filters, ['cursor']));
@@ -115,7 +119,16 @@ class TraderService
     }
 
     /**
-     * Apply trader search.
+     * Apply global trader search.
+     *
+     * Searches across:
+     * - TIN
+     * - Business name
+     * - Owner name
+     * - Phone number
+     * - City
+     * - Subcity
+     * - Wereda
      */
     private function applySearch(Builder $query, array $filters): void
     {
@@ -130,7 +143,10 @@ class TraderService
                 ->where('tin', 'ILIKE', "%{$search}%")
                 ->orWhere('business_name', 'ILIKE', "%{$search}%")
                 ->orWhere('owner_name', 'ILIKE', "%{$search}%")
-                ->orWhere('phone_number', 'ILIKE', "%{$search}%");
+                ->orWhere('phone_number', 'ILIKE', "%{$search}%")
+                ->orWhere('city', 'ILIKE', "%{$search}%")
+                ->orWhere('subcity', 'ILIKE', "%{$search}%")
+                ->orWhere('wereda', 'ILIKE', "%{$search}%");
         });
     }
 
@@ -150,27 +166,31 @@ class TraderService
             return;
         }
 
-        $query->whereHas('annualTraders', function (Builder $builder) use ($filters) {
-            if (!empty($filters['annual_period_id'])) {
-                $builder->where(
-                    'annual_period_id',
-                    $filters['annual_period_id']
-                );
-            }
+        $query->whereHas(
+            'annualTraders',
+            function (Builder $builder) use ($filters) {
 
-            if (!empty($filters['payment_status'])) {
-                $builder->where(
-                    'payment_status',
-                    $filters['payment_status']
-                );
-            }
+                if (!empty($filters['annual_period_id'])) {
+                    $builder->where(
+                        'annual_period_id',
+                        $filters['annual_period_id']
+                    );
+                }
 
-            if (!empty($filters['registration_status'])) {
-                $builder->where(
-                    'registration_status',
-                    $filters['registration_status']
-                );
+                if (!empty($filters['payment_status'])) {
+                    $builder->where(
+                        'payment_status',
+                        $filters['payment_status']
+                    );
+                }
+
+                if (!empty($filters['registration_status'])) {
+                    $builder->where(
+                        'registration_status',
+                        $filters['registration_status']
+                    );
+                }
             }
-        });
+        );
     }
 }
