@@ -146,11 +146,15 @@ class StageImportRowsJob implements ShouldQueue
             $rawData = $record['data'];
 
             /*
-             * Normalize the three Excel name columns explicitly.
+             * Normalize source column names.
              *
-             * This also handles common abbreviated headers.
+             * Supports:
+             * - First, middle, and last names.
+             * - City, subcity, and wereda location fields.
+             *
+             * Original source values are retained in raw_data.
              */
-            $rawData = $this->normalizeNameColumns($rawData);
+            $rawData = $this->normalizeImportColumns($rawData);
 
             $result = $validationService->validateRow(
                 $batch,
@@ -185,8 +189,6 @@ class StageImportRowsJob implements ShouldQueue
 
             /*
              * Log name mapping for diagnosis.
-             * Only names are logged here; avoid logging full
-             * trader records or phone numbers.
              */
             if ($batch->import_type === 'MASTER') {
                 Log::debug('Import owner name mapping.', [
@@ -218,6 +220,10 @@ class StageImportRowsJob implements ShouldQueue
                 'owner_name' => $ownerName,
                 'phone_number' => $data['phone_number'] ?? null,
 
+                /*
+                 * Keep the complete normalized source row.
+                 * This includes city, subcity, and wereda.
+                 */
                 'raw_data' => json_encode(
                     $rawData,
                     JSON_UNESCAPED_UNICODE |
@@ -288,11 +294,16 @@ class StageImportRowsJob implements ShouldQueue
     }
 
     /**
-     * Map common first, middle, and last name header variations.
+     * Normalize import column names.
+     *
+     * Supports common variations in source Excel/CSV headers.
      */
-    private function normalizeNameColumns(array $row): array
+    private function normalizeImportColumns(array $row): array
     {
         $aliases = [
+            /*
+             * Owner name columns.
+             */
             'first_name' => [
                 'first_name',
                 'firstname',
@@ -316,6 +327,35 @@ class StageImportRowsJob implements ShouldQueue
                 'lname',
                 'last',
             ],
+
+            /*
+             * Trader location columns.
+             */
+            'city' => [
+                'city',
+                'town',
+                'city_name',
+                'town_name',
+            ],
+
+            'subcity' => [
+                'subcity',
+                'sub_city',
+                'sub_city_name',
+                'subcity_name',
+                'sub_city_name',
+            ],
+
+            'wereda' => [
+                'wereda',
+                'woreda',
+                'wereda_number',
+                'woreda_number',
+                'wereda_no',
+                'woreda_no',
+                'wereda_name',
+                'woreda_name',
+            ],
         ];
 
         foreach ($aliases as $target => $keys) {
@@ -329,6 +369,7 @@ class StageImportRowsJob implements ShouldQueue
             foreach ($keys as $key) {
                 if (
                     isset($row[$key]) &&
+                    is_scalar($row[$key]) &&
                     trim((string) $row[$key]) !== ''
                 ) {
                     $row[$target] = $row[$key];

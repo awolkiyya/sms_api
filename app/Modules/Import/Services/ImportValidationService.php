@@ -91,9 +91,11 @@ class ImportValidationService
                 'business_name',
                 'phone_number',
             ],
+
             'PAID' => [
                 'tin',
             ],
+
             default => throw new RuntimeException(
                 'Unsupported import type.'
             ),
@@ -114,11 +116,16 @@ class ImportValidationService
     /**
      * Normalize and validate one import row.
      *
-     * Excel name columns:
+     * Supported name columns:
      * first_name, middle_name, last_name
+     *
+     * Supported location columns:
+     * city, subcity, wereda
      *
      * Database name column:
      * owner_name
+     *
+     * Location fields are optional.
      *
      * @return array{
      *     data: array<string, mixed>,
@@ -139,6 +146,9 @@ class ImportValidationService
          */
         $ownerName = $this->buildOwnerName($row);
 
+        /*
+         * Normalize all supported import fields.
+         */
         $data = [
             'tin' => $this->normalizeTin(
                 $row['tin'] ?? null
@@ -152,6 +162,19 @@ class ImportValidationService
 
             'phone_number' => $this->normalizePhone(
                 $row['phone_number'] ?? null
+            ),
+
+            // Optional trader location fields.
+            'city' => $this->normalizeText(
+                $row['city'] ?? null
+            ),
+
+            'subcity' => $this->normalizeText(
+                $row['subcity'] ?? null
+            ),
+
+            'wereda' => $this->normalizeText(
+                $row['wereda'] ?? null
             ),
         ];
 
@@ -197,6 +220,24 @@ class ImportValidationService
             ) {
                 $errors['phone_number'][] =
                     'Phone number format is invalid.';
+            }
+
+            /*
+             * Validate optional location fields.
+             */
+            foreach ([
+                'city',
+                'subcity',
+                'wereda',
+            ] as $field) {
+                if (
+                    $data[$field] !== null &&
+                    mb_strlen($data[$field]) > 255
+                ) {
+                    $errors[$field][] =
+                        ucfirst($field) .
+                        ' cannot exceed 255 characters.';
+                }
             }
         }
 

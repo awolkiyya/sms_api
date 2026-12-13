@@ -2,7 +2,6 @@
 
 namespace App\Modules\Import\Services;
 
-use App\Models\AnnualTrader;
 use App\Models\ImportBatch;
 use App\Models\ImportRow;
 use Illuminate\Support\Collection;
@@ -76,7 +75,9 @@ class ImportProcessingService
     /**
      * Bulk process MASTER trader records.
      *
-     * Uses PostgreSQL INSERT ... ON CONFLICT ... RETURNING.
+     * Includes optional city, subcity, and wereda fields.
+     *
+     * Uses PostgreSQL INSERT ... ON CONFLICT.
      */
     private function processMasterChunk(
         ImportBatch $batch,
@@ -95,8 +96,7 @@ class ImportProcessingService
 
                 /*
                  * Duplicate TINs should already have been detected
-                 * during staging. This is an additional safeguard
-                 * against duplicate values within this chunk.
+                 * during staging. This is an additional safeguard.
                  */
                 if (isset($seenTins[$tin])) {
                     $skippedRows[] = $row->id;
@@ -130,14 +130,32 @@ class ImportProcessingService
                     (string) ($row->owner_name ?? '')
                 );
 
+                /*
+                 * Read the original imported row.
+                 *
+                 * Location fields are preserved in raw_data
+                 * by StageImportRowsJob.
+                 */
+                $rawData = $this->getRawData($row);
+
+                $location = $this->extractLocation($rawData);
+
                 $records[] = [
                     'id' => (string) Str::uuid(),
                     'tin' => $tin,
                     'business_name' => $businessName,
+
                     'owner_name' => $ownerName !== ''
                         ? $ownerName
                         : null,
+
                     'phone_number' => $phoneNumber,
+
+                    // Optional trader location information.
+                    'city' => $location['city'],
+                    'subcity' => $location['subcity'],
+                    'wereda' => $location['wereda'],
+
                     'last_imported_at' => $now,
                     'created_at' => $now,
                     'updated_at' => $now,
@@ -155,11 +173,13 @@ class ImportProcessingService
         }
 
         if ($records !== []) {
-            $this->upsertTraders($records, $now);
+            /*
+             * Create or update master trader records.
+             */
+            $this->upsertTraders($records);
 
             /*
-             * The upsert returns the actual trader UUIDs.
-             * Use them to create or reactivate annual memberships.
+             * Retrieve the actual trader UUIDs after upsert.
              */
             $tradersByTin = DB::table('traders')
                 ->whereIn(
@@ -194,6 +214,11 @@ class ImportProcessingService
                 ];
             }
 
+            /*
+             * Create or reactivate annual memberships.
+             *
+             * Existing payment statuses remain unchanged.
+             */
             $this->upsertAnnualMemberships($annualRecords);
 
             $this->markRows(
@@ -220,26 +245,31 @@ class ImportProcessingService
     }
 
     /**
-     * Bulk upsert traders.
+     * Bulk upsert master traders.
      *
-     * Existing owner_name is preserved when the imported
-     * owner_name is NULL or empty.
+     * Existing optional information is preserved when the
+     * corresponding imported value is NULL or empty.
      */
-    private function upsertTraders(
-        array $records,
-        mixed $now
-    ): void {
+    private function upsertTraders(array $records): void
+    {
+        if ($records === []) {
+            return;
+        }
+
         $values = [];
         $bindings = [];
 
         foreach ($records as $record) {
-            $values[] = '(?, ?, ?, ?, ?, ?, ?, ?)';
+            $values[] = '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
 
             $bindings[] = $record['id'];
             $bindings[] = $record['tin'];
             $bindings[] = $record['business_name'];
             $bindings[] = $record['owner_name'];
             $bindings[] = $record['phone_number'];
+            $bindings[] = $record['city'];
+            $bindings[] = $record['subcity'];
+            $bindings[] = $record['wereda'];
             $bindings[] = $record['last_imported_at'];
             $bindings[] = $record['created_at'];
             $bindings[] = $record['updated_at'];
@@ -252,6 +282,9 @@ class ImportProcessingService
                 business_name,
                 owner_name,
                 phone_number,
+                city,
+                subcity,
+                wereda,
                 last_imported_at,
                 created_at,
                 updated_at
@@ -261,12 +294,33 @@ class ImportProcessingService
             ON CONFLICT (tin)
             DO UPDATE SET
                 business_name = EXCLUDED.business_name,
+
                 phone_number = EXCLUDED.phone_number,
+
                 owner_name = CASE
                     WHEN NULLIF(BTRIM(EXCLUDED.owner_name), \'\') IS NOT NULL
                     THEN EXCLUDED.owner_name
                     ELSE traders.owner_name
                 END,
+
+                city = CASE
+                    WHEN NULLIF(BTRIM(EXCLUDED.city), \'\') IS NOT NULL
+                    THEN EXCLUDED.city
+                    ELSE traders.city
+                END,
+
+                subcity = CASE
+                    WHEN NULLIF(BTRIM(EXCLUDED.subcity), \'\') IS NOT NULL
+                    THEN EXCLUDED.subcity
+                    ELSE traders.subcity
+                END,
+
+                wereda = CASE
+                    WHEN NULLIF(BTRIM(EXCLUDED.wereda), \'\') IS NOT NULL
+                    THEN EXCLUDED.wereda
+                    ELSE traders.wereda
+                END,
+
                 last_imported_at = EXCLUDED.last_imported_at,
                 updated_at = EXCLUDED.updated_at
 
@@ -274,6 +328,108 @@ class ImportProcessingService
         ';
 
         DB::select($sql, $bindings);
+    }
+
+    /**
+     * Retrieve the original imported row from raw_data.
+     *
+     * Supports both an already-decoded array and JSON string.
+     */
+    private function getRawData(ImportRow $row): array
+    {
+        $rawData = $row->raw_data;
+
+        if (is_array($rawData)) {
+            return $rawData;
+        }
+
+        if (is_object($rawData)) {
+            return (array) $rawData;
+        }
+
+        if (!is_string($rawData) || trim($rawData) === '') {
+            return [];
+        }
+
+        $decoded = json_decode($rawData, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Extract optional trader location information.
+     *
+     * Supports common variations in source column names.
+     */
+    private function extractLocation(array $rawData): array
+    {
+        return [
+            'city' => $this->firstAvailableValue(
+                $rawData,
+                [
+                    'city',
+                    'town',
+                ]
+            ),
+
+            'subcity' => $this->firstAvailableValue(
+                $rawData,
+                [
+                    'subcity',
+                    'sub_city',
+                    'sub_city_name',
+                    'subcity_name',
+                ]
+            ),
+
+            'wereda' => $this->firstAvailableValue(
+                $rawData,
+                [
+                    'wereda',
+                    'woreda',
+                    'wereda_number',
+                    'woreda_number',
+                ]
+            ),
+        ];
+    }
+
+    /**
+     * Return the first non-empty normalized value.
+     */
+    private function firstAvailableValue(
+        array $data,
+        array $keys
+    ): ?string {
+        foreach ($keys as $key) {
+            if (!array_key_exists($key, $data)) {
+                continue;
+            }
+
+            $value = $this->normalizeOptionalText(
+                $data[$key]
+            );
+
+            if ($value !== null) {
+                return $value;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Normalize optional text values.
+     */
+    private function normalizeOptionalText(mixed $value): ?string
+    {
+        if (!is_scalar($value)) {
+            return null;
+        }
+
+        $value = trim((string) $value);
+
+        return $value === '' ? null : $value;
     }
 
     /**
@@ -331,6 +487,8 @@ class ImportProcessingService
 
     /**
      * Bulk process authoritative PAID-status imports.
+     *
+     * This method deliberately does not update master traders.
      */
     private function processPaidChunk(
         ImportBatch $batch,
@@ -380,7 +538,9 @@ class ImportProcessingService
 
         $tins = array_column($records, 'tin');
 
-        // Retrieve all matching master traders in one query.
+        /*
+         * Retrieve all matching master traders in one query.
+         */
         $tradersByTin = DB::table('traders')
             ->whereIn('tin', $tins)
             ->get(['id', 'tin'])
@@ -390,7 +550,9 @@ class ImportProcessingService
             ->pluck('id')
             ->all();
 
-        // Retrieve annual memberships in one query.
+        /*
+         * Retrieve annual memberships in one query.
+         */
         $membershipsByTraderId = $traderIds === []
             ? collect()
             : DB::table('annual_traders')
@@ -439,7 +601,9 @@ class ImportProcessingService
             $processedRowIds[] = $rowId;
         }
 
-        // Update all eligible annual memberships in one query.
+        /*
+         * Update eligible annual memberships only.
+         */
         if ($paidMembershipIds !== []) {
             DB::table('annual_traders')
                 ->whereIn('id', $paidMembershipIds)
