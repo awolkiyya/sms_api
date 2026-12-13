@@ -4,26 +4,24 @@ namespace App\Modules\Trader\Services;
 
 use App\Models\AnnualTrader;
 use App\Models\Trader;
-use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Contracts\Pagination\CursorPaginator;
 use Illuminate\Database\Eloquent\Builder;
 
 class TraderService
 {
     /**
      * Paginate traders with optional filters.
+     *
+     * Uses cursor pagination to avoid expensive OFFSET queries
+     * when navigating large trader datasets.
      */
-    public function paginate(array $filters = []): LengthAwarePaginator
+    public function paginate(array $filters = []): CursorPaginator
     {
-        $query = Trader::query()
-            ->withCount('annualTraders');
+        $query = Trader::query();
 
         $this->applySearch($query, $filters);
 
         $this->applyAnnualFilters($query, $filters);
-
-        $sortBy = $filters['sort_by'] ?? 'created_at';
-
-        $sortDirection = $filters['sort_direction'] ?? 'desc';
 
         $allowedSortColumns = [
             'tin',
@@ -34,18 +32,33 @@ class TraderService
             'created_at',
         ];
 
+        $sortBy = $filters['sort_by'] ?? 'created_at';
+
         if (!in_array($sortBy, $allowedSortColumns, true)) {
             $sortBy = 'created_at';
         }
 
-        $query->orderBy($sortBy, $sortDirection);
+        $sortDirection = strtolower(
+            $filters['sort_direction'] ?? 'desc'
+        );
+
+        if (!in_array($sortDirection, ['asc', 'desc'], true)) {
+            $sortDirection = 'desc';
+        }
 
         $perPage = min(
-            max((int) ($filters['per_page'] ?? 10), 1),
+            max((int) ($filters['per_page'] ?? 25), 1),
             100
         );
 
-        return $query->paginate($perPage);
+        // Add a unique tie-breaker for deterministic cursor pagination.
+        $query->orderBy($sortBy, $sortDirection);
+
+        if ($sortBy !== 'id') {
+            $query->orderBy('id', $sortDirection);
+        }
+
+        return $query->cursorPaginate($perPage);
     }
 
     /**
