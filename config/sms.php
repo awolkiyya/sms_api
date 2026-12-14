@@ -59,70 +59,82 @@ return [
 
     ],
 
-    
+
+/*
+|--------------------------------------------------------------------------
+| SMS Messages
+|--------------------------------------------------------------------------
+*/
+
+'messages' => [
+
     /*
     |--------------------------------------------------------------------------
-    | SMS Messages
+    | Payment Reminder
     |--------------------------------------------------------------------------
     */
 
-    'messages' => [
+    'payment_reminder' => <<<'SMS'
+        Hubachiisa!
 
-        /*
-        |--------------------------------------------------------------------------
-        | Payment Reminder
-        |--------------------------------------------------------------------------
-        */
+        Daldaltoota Bulchiinsa Magaalaa Adaamaa hundaaf
 
-        'payment_reminder' => <<<'SMS'
-            Hubachiisa!
+        Obbo/Aadde {owner_manager_name},
 
-            Daldaltoota Bulchiinsa Magaalaa Adaamaa hundaaf
+        Haaromsi heyyama daldalaa bara {year} A.L.I. hanga Muddee {payment_deadline}tti akka ta'e isin beeksifna. Guyyoota {remaining_days} qofatu hafe.
 
-            Kabajamoo daldaltoota magaalaa keenyaa {owner_manager_name},
+        Yeroo kaa'ame keessatti heyyamni daldalaa hin haaromfamne bu'uura Labsii Lakkoofsa 980/2008, Keewwata 27(4)tiin tarkaanfiin seeraa kan irratti fudhatamu ta'uu isaa ni beeksifna.
 
-            Haaromsi heyyama daldalaa bara {year} A.L.I. hanga Muddee {payment_deadline}tti akka ta'e isin beeksifna. Guyyoota {remaining_days} qofatu hafe. Yeroo kaa'ame kana keessatti heyyama daldalaa keessan akka haaromsitan kabajaan isin yaadachiisna. Yeroo kaa'ame keessatti heyyamni daldalaa hin haaromfamne bu'uura Labsii Lakkoofsa 980/2008, Keewwata 27(4)tiin tarkaanfiin seeraa kan irratti fudhatamu ta'uu isaa ni beeksifna.
+        Waajjira Invastimantii fi Daldalaa Bulchiinsa Magaalaa Adaamaa.
 
-            Haaluma kanaan, daldaltoota heyyama daldalaa isaanii dursanii haaromsan hundaaf galata guddaa galchina.
+        ማሳሰቢያ!
 
-            Waajjira Invastimantii fi Daldalaa Bulchiinsa Magaalaa Adaamaa.
+        ለአዳማ ከተማ አስተዳደር ነጋዴዎች በሙሉ
 
+        አቶ/ወ/ሮ {owner_manager_name}፣
 
-            ማሳሰቢያ!
+        የ{year} ዓ.ም. የንግድ ፈቃድ እድሳት እስከ ታህሣሥ {payment_deadline} ድረስ መሆኑን እያሳሰብን፣ {remaining_days} ቀናት ብቻ እንደቀሩ እናሳውቃለን።
 
-            ለአዳማ ከተማ አስተዳደር ነጋዴዎች በሙሉ
+        በጊዜ ገደቡ ውስጥ ያልታደሱ የንግድ ፈቃዶች በአዋጅ ቁጥር 980/2008 አንቀጽ 27(4) መሠረት እርምጃ የሚወሰድባቸው መሆኑን እናሳውቃለን።
 
-            ለተከበሩ የከተማችን ነጋዴ {owner_manager_name}፣
-
-            የ{year} ዓ.ም. የንግድ ፈቃድ እድሳት እስከ ታህሣሥ {payment_deadline} ድረስ መሆኑን እያሳሰብን፣ {remaining_days} ቀናት ብቻ እንደቀሩ እናሳውቃለን። በተቀመጠው የጊዜ ገደብ ውስጥ የንግድ ፈቃዳችሁን እንድታድሱ በአክብሮት እናሳስባለን። በጊዜ ገደቡ ውስጥ ያልታደሱ የንግድ ፈቃዶች በአዋጅ ቁጥር 980/2008 አንቀጽ 27(4) መሠረት እርምጃ የሚወሰድባቸው መሆኑን እናሳውቃለን።
-
-            በዚህ መሠረት ቀድመው የንግድ ፈቃዳቸውን ላሳደሱ ነጋዴዎች ሁሉ ምስጋናችንን እናቀርባለን።
-
-            የአዳማ ከተማ ኢንቨስትመንትና ንግድ ጽ/ቤት።
+        የአዳማ ከተማ ኢንቨስትመንትና ንግድ ጽ/ቤት።
         SMS,
 
-        /*
-        |--------------------------------------------------------------------------
-        | Penalty Notice
-        |--------------------------------------------------------------------------
-        */
 
-        'penalty_notice' => <<<'SMS'
-            Hubachiisa!
+            /*
+            |--------------------------------------------------------------------------
+            | Penalty Notice
+            |--------------------------------------------------------------------------
+            */
 
-            Kabajamoo {owner_manager_name}, heyyamni daldalaa bara {year} hanga Muddee {payment_deadline}tti hin haaromfamne. Bu'uura Labsii Lakkoofsa 980/2008, Keewwata 27(4)tiin tarkaanfiin seeraa irratti fudhatamuu akka danda'u isin beeksifna.
+    'penalty_notice' => <<<'SMS'
+        Hubachiisa!
 
-            Waajjira Invastimantii fi Daldalaa Bulchiinsa Magaalaa Adaamaa.
+        Daldaltoota Bulchiinsa Magaalaa Adaamaa hundaaf
 
+        Obbo/Aadde {owner_manager_name},
 
-            ማሳሰቢያ!
+        Haaromsi heyyama daldalaa bara {year} A.L.I. hanga Muddee {payment_deadline}tti akka ta'e isin beeksifna.
 
-            ክቡር/ክብርት {owner_manager_name}፣ የ{year} ዓ.ም. የንግድ ፈቃድ እስከ ታህሣሥ {payment_deadline} ድረስ አልታደሰም። በአዋጅ ቁጥር 980/2008 አንቀጽ 27(4) መሠረት ሕጋዊ እርምጃ ሊወሰድ እንደሚችል እናሳውቃለን።
+        Yeroo kaa'ame keessatti heyyamni daldalaa hin haaromfamne bu'uura Labsii Lakkoofsa 980/2008, Keewwata 27(4)tiin tarkaanfiin seeraa kan irratti fudhatamu ta'uu isaa ni beeksifna.
 
-            የአዳማ ከተማ ኢንቨስትመንትና ንግድ ጽ/ቤት።
+        Waajjira Invastimantii fi Daldalaa Bulchiinsa Magaalaa Adaamaa.
+
+        ማሳሰቢያ!
+
+        ለአዳማ ከተማ አስተዳደር ነጋዴዎች በሙሉ
+
+        አቶ/ወ/ሮ {owner_manager_name}፣
+
+        የ{year} ዓ.ም. የንግድ ፈቃድ እድሳት እስከ ታህሣሥ {payment_deadline} ድረስ መሆኑን እናሳውቃለን።
+
+        በተቀመጠው የጊዜ ገደብ ውስጥ ያልታደሱ የንግድ ፈቃዶች በአዋጅ ቁጥር 980/2008 አንቀጽ 27(4) መሠረት እርምጃ የሚወሰድባቸው መሆኑን እናሳውቃለን።
+
+        የአዳማ ከተማ ኢንቨስትመንትና ንግድ ጽ/ቤት።
         SMS,
 
-    ],
+        ],
+
 
 
 ];
