@@ -11,7 +11,7 @@ use App\Modules\Import\Resources\ImportUploadResource;
 use App\Modules\Import\Services\ImportUploadService;
 use App\Services\ApiResponse;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Support\Facades\Auth;
+use Illuminate\Http\Request;
 
 class ImportUploadController extends Controller
 {
@@ -30,7 +30,7 @@ class ImportUploadController extends Controller
     ): JsonResponse {
         $upload = $this->uploadService->create(
             $request->validated(),
-            Auth::user()
+            $request->user()
         );
 
         $upload->load([
@@ -58,7 +58,7 @@ class ImportUploadController extends Controller
             $uploadId,
             $chunkIndex,
             $request->file('chunk'),
-            Auth::user()
+            $request->user()
         );
 
         $upload->load([
@@ -77,15 +77,18 @@ class ImportUploadController extends Controller
      *
      * GET /api/v1/imports/uploads/{uploadId}
      */
-    public function show(string $uploadId): JsonResponse
-    {
+    public function show(
+        string $uploadId
+    ): JsonResponse {
+        $user = request()->user();
+
         $upload = ImportUpload::query()
             ->with([
                 'chunks',
                 'importBatch',
             ])
             ->whereKey($uploadId)
-            ->where('uploaded_by', Auth::id())
+            ->where('uploaded_by', $user->getAuthIdentifier())
             ->firstOrFail();
 
         return ApiResponse::success(
@@ -98,14 +101,6 @@ class ImportUploadController extends Controller
      * Complete the upload and dispatch file assembly.
      *
      * POST /api/v1/imports/uploads/{uploadId}/complete
-     *
-     * The subsequent workflow is automatic:
-     *
-     * 1. Assemble uploaded chunks.
-     * 2. Validate the import file.
-     * 3. Stage and validate import rows.
-     * 4. Process valid rows.
-     * 5. Finalize the import batch.
      */
     public function complete(
         CompleteImportUploadRequest $request,
@@ -113,7 +108,7 @@ class ImportUploadController extends Controller
     ): JsonResponse {
         $upload = $this->uploadService->complete(
             $uploadId,
-            Auth::user(),
+            $request->user(),
             $request->validated('checksum')
         );
 
@@ -125,6 +120,31 @@ class ImportUploadController extends Controller
         return ApiResponse::success(
             new ImportUploadResource($upload),
             'Import upload completed. File assembly and import processing will continue automatically.'
+        );
+    }
+
+    /**
+     * Cancel an upload that has not started assembly.
+     *
+     * DELETE /api/v1/imports/uploads/{uploadId}
+     */
+    public function destroy(
+        Request $request,
+        string $uploadId
+    ): JsonResponse {
+        $upload = $this->uploadService->cancel(
+            $uploadId,
+            $request->user()
+        );
+
+        $upload->load([
+            'chunks',
+            'importBatch',
+        ]);
+
+        return ApiResponse::success(
+            new ImportUploadResource($upload),
+            'Import upload cancelled successfully.'
         );
     }
 }

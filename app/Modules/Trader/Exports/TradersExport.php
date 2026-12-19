@@ -2,6 +2,7 @@
 
 namespace App\Modules\Trader\Exports;
 
+use Andegna\DateTime as EthiopianDateTime;
 use App\Models\Trader;
 use Illuminate\Database\Eloquent\Builder;
 use Maatwebsite\Excel\Concerns\FromQuery;
@@ -30,6 +31,11 @@ class TradersExport implements
     private int $rowNumber = 0;
 
     /**
+     * Application timezone.
+     */
+    private const TIMEZONE = 'Africa/Addis_Ababa';
+
+    /**
      * Initialize export filters.
      */
     public function __construct(
@@ -44,6 +50,8 @@ class TradersExport implements
      * Supports:
      * - Global search across trader information.
      * - Individual city, subcity and wereda filters.
+     * - Minimum license count.
+     * - Maximum license count.
      *
      * Uses database chunking through FromQuery.
      */
@@ -59,6 +67,7 @@ class TradersExport implements
                 'city',
                 'subcity',
                 'wereda',
+                'license_count',
                 'last_imported_at',
             ]);
 
@@ -106,6 +115,38 @@ class TradersExport implements
 
         /*
         |--------------------------------------------------------------------------
+        | Minimum License Count
+        |--------------------------------------------------------------------------
+        */
+
+        $minLicenseCount = $this->filters['min_license_count'] ?? null;
+
+        if ($minLicenseCount !== null && $minLicenseCount !== '') {
+            $query->where(
+                'license_count',
+                '>=',
+                (int) $minLicenseCount
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Maximum License Count
+        |--------------------------------------------------------------------------
+        */
+
+        $maxLicenseCount = $this->filters['max_license_count'] ?? null;
+
+        if ($maxLicenseCount !== null && $maxLicenseCount !== '') {
+            $query->where(
+                'license_count',
+                '<=',
+                (int) $maxLicenseCount
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
         | Stable Export Ordering
         |--------------------------------------------------------------------------
         */
@@ -129,8 +170,31 @@ class TradersExport implements
             'City',
             'Subcity',
             'Wereda',
-            'Last Imported At',
+            'License Count',
+            'Last Imported At (E.C.)',
         ];
+    }
+
+    /**
+     * Convert Gregorian timestamp to Ethiopian calendar.
+     *
+     * Database timestamps remain Gregorian.
+     * Conversion is only performed for export display.
+     */
+    private function formatEthiopianDate($date): ?string
+    {
+        if ($date === null) {
+            return null;
+        }
+
+        $gregorianDate = $date->copy()
+            ->timezone(self::TIMEZONE);
+
+        $ethiopianDate = new EthiopianDateTime(
+            $gregorianDate
+        );
+
+        return $ethiopianDate->format('Y-m-d H:i:s');
     }
 
     /**
@@ -147,15 +211,17 @@ class TradersExport implements
             $trader->city,
             $trader->subcity,
             (string) $trader->wereda,
-            $trader->last_imported_at?->format('Y-m-d H:i:s'),
+            (int) $trader->license_count,
+            $this->formatEthiopianDate($trader->last_imported_at),
         ];
     }
 
     /**
-     * Format identifier columns as text in Excel.
+     * Format Excel columns.
      *
-     * Prevents Excel from converting identifiers
-     * into numeric values.
+     * Identifier columns are stored as text.
+     * License count is stored as a number.
+     * Ethiopian date is stored as text to preserve its display.
      */
     public function columnFormats(): array
     {
@@ -163,6 +229,8 @@ class TradersExport implements
             'B' => NumberFormat::FORMAT_TEXT,
             'E' => NumberFormat::FORMAT_TEXT,
             'H' => NumberFormat::FORMAT_TEXT,
+            'I' => NumberFormat::FORMAT_NUMBER,
+            'J' => NumberFormat::FORMAT_TEXT,
         ];
     }
 
@@ -180,7 +248,8 @@ class TradersExport implements
             'F' => 20,
             'G' => 22,
             'H' => 15,
-            'I' => 24,
+            'I' => 16,
+            'J' => 27,
         ];
     }
 
@@ -193,17 +262,15 @@ class TradersExport implements
         $sheet->freezePane('A2');
 
         // Enable filtering.
-        $sheet->setAutoFilter(
-            'A1:I1'
-        );
+        $sheet->setAutoFilter('A1:J1');
 
         // Vertically center exported cells.
-        $sheet->getStyle('A:I')
+        $sheet->getStyle('A:J')
             ->getAlignment()
             ->setVertical(Alignment::VERTICAL_CENTER);
 
         // Style the header row.
-        $sheet->getStyle('A1:I1')->applyFromArray([
+        $sheet->getStyle('A1:J1')->applyFromArray([
             'font' => [
                 'bold' => true,
                 'size' => 11,
@@ -240,6 +307,11 @@ class TradersExport implements
 
         // Center sequential numbers.
         $sheet->getStyle('A:A')
+            ->getAlignment()
+            ->setHorizontal(Alignment::HORIZONTAL_CENTER);
+
+        // Center license counts.
+        $sheet->getStyle('I:I')
             ->getAlignment()
             ->setHorizontal(Alignment::HORIZONTAL_CENTER);
 

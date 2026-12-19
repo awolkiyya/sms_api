@@ -3,6 +3,7 @@
 namespace App\Modules\Import\Services;
 
 use App\Models\ImportBatch;
+use App\Support\TinNormalizer;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
@@ -15,10 +16,27 @@ class ImportBatchService
 {
     private const INSERT_BATCH_SIZE = 1000;
 
-    private const REQUIRED_MASTER_COLUMNS = [
-        'tin',
-        'business_name',
-        'phone_number',
+    private const MAX_LICENSE_NUMBER_LENGTH = 100;
+
+    private const MAX_BUSINESS_NAME_LENGTH = 255;
+
+    private const MAX_OWNER_NAME_LENGTH = 255;
+
+    private const REQUIRED_COLUMNS = [
+        'MASTER' => [
+            'tin',
+            'license_number',
+            'business_name',
+            'phone_number',
+        ],
+        'PAID' => [
+            'tin',
+            'license_number',
+        ],
+        'UNPAID' => [
+            'tin',
+            'license_number',
+        ],
     ];
 
     /**
@@ -26,6 +44,9 @@ class ImportBatchService
      *
      * Valid rows are staged for automatic processing.
      * Invalid rows are retained for reporting.
+     *
+     * A TIN may appear multiple times when each row has a
+     * different license number.
      */
     public function validateAndStage(ImportBatch $batch): ImportBatch
     {
@@ -48,7 +69,10 @@ class ImportBatchService
         $upload = $batch->upload;
         $disk = Storage::disk($upload->disk);
 
-        if (!$upload->file_path || !$disk->exists($upload->file_path)) {
+        if (
+            !$upload->file_path ||
+            !$disk->exists($upload->file_path)
+        ) {
             throw new RuntimeException(
                 'The assembled import file could not be found.'
             );
@@ -66,7 +90,13 @@ class ImportBatchService
         $validRows = 0;
         $invalidRows = 0;
 
-        $seenTins = [];
+        /*
+         * Track exact normalized TIN + license combinations.
+         *
+         * The same TIN with different license numbers is allowed.
+         */
+        $seenLicensePairs = [];
+
         $insertBuffer = [];
 
         $headers = null;
@@ -110,23 +140,65 @@ class ImportBatchService
                         $values
                     );
 
+                    /*
+                     * Normalize TIN BEFORE validation and duplicate
+                     * detection.
+                     *
+                     * Invalid TINs become null and are rejected by
+                     * validateRow().
+                     */
+                    $tin = TinNormalizer::normalize(
+                        $normalized['tin'] ?? null
+                    );
+
+                    $normalized['tin'] = $tin;
+
+                    /*
+                     * Normalize license number without converting
+                     * it to an integer.
+                     *
+                     * Leading zeros must be preserved.
+                     */
+                    $licenseNumber = $normalized['license_number'] ?? null;
+
+                    if ($licenseNumber !== null) {
+                        $licenseNumber = trim($licenseNumber);
+
+                        $normalized['license_number'] = $licenseNumber;
+                    }
+
+                    /*
+                     * Validate the normalized row.
+                     */
                     $errors = $this->validateRow(
                         $normalized,
                         $batch->import_type
                     );
 
-                    $tin = $normalized['tin'] ?? null;
+                    /*
+                     * Reject duplicate normalized TIN + license pairs.
+                     *
+                     * Different licenses belonging to the same TIN
+                     * are allowed.
+                     */
+                    if (
+                        $tin !== null &&
+                        $licenseNumber !== null &&
+                        $licenseNumber !== ''
+                    ) {
+                        $pairKey = $this->licensePairKey(
+                            $tin,
+                            $licenseNumber
+                        );
 
-                    if ($tin !== null && $tin !== '') {
-                        $normalizedTin = strtoupper(trim($tin));
-
-                        if (isset($seenTins[$normalizedTin])) {
-                            $errors[] = 'Duplicate TIN in this import file.';
+                        if (isset($seenLicensePairs[$pairKey])) {
+                            $errors[] = (
+                                'Duplicate TIN and license number '
+                                . 'combination in this import file.'
+                            );
                         } else {
-                            $seenTins[$normalizedTin] = true;
+                            $seenLicensePairs[$pairKey] = true;
                         }
-
-                        $normalized['tin'] = $normalizedTin;
                     }
 
                     $isValid = $errors === [];
@@ -137,18 +209,23 @@ class ImportBatchService
                         $invalidRows++;
                     }
 
+                    $now = now();
+
                     $insertBuffer[] = [
                         'import_batch_id' => $batch->id,
                         'row_number' => $dataRowNumber + 1,
 
                         'tin' => $normalized['tin'] ?? null,
+                        'license_number' => $normalized['license_number'] ?? null,
+
                         'business_name' => $normalized['business_name'] ?? null,
                         'owner_name' => $normalized['owner_name'] ?? null,
                         'phone_number' => $normalized['phone_number'] ?? null,
 
                         'raw_data' => json_encode(
                             $this->mapRawRow($headers, $values),
-                            JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
+                            JSON_UNESCAPED_UNICODE
+                                | JSON_INVALID_UTF8_SUBSTITUTE
                         ),
 
                         'validation_status' => $isValid
@@ -157,15 +234,16 @@ class ImportBatchService
 
                         'validation_errors' => json_encode(
                             $errors,
-                            JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
+                            JSON_UNESCAPED_UNICODE
+                                | JSON_INVALID_UTF8_SUBSTITUTE
                         ),
 
                         'processing_status' => 'PENDING',
                         'processing_error' => null,
                         'processed_at' => null,
 
-                        'created_at' => now(),
-                        'updated_at' => now(),
+                        'created_at' => $now,
+                        'updated_at' => $now,
                     ];
 
                     if (count($insertBuffer) >= self::INSERT_BATCH_SIZE) {
@@ -217,17 +295,25 @@ class ImportBatchService
 
                 $metadata['validation_completed_at'] = now()->toISOString();
 
+                $metadata['duplicate_detection'] = 'TIN_AND_LICENSE_NUMBER';
+
+                $metadata['tin_normalization'] = 'PAD_LEFT_TO_10_DIGITS';
+
                 if ($validRows === 0) {
                     $lockedBatch->update([
                         'total_rows' => $totalRows,
                         'valid_rows' => 0,
                         'invalid_rows' => $invalidRows,
+
                         'processed_rows' => 0,
                         'successful_rows' => 0,
                         'failed_rows' => 0,
                         'skipped_rows' => 0,
+
                         'status' => 'FAILED',
-                        'error_message' => 'No valid rows were found in the import file.',
+                        'error_message' => (
+                            'No valid rows were found in the import file.'
+                        ),
                         'failed_at' => now(),
                         'metadata' => $metadata,
                     ]);
@@ -239,10 +325,12 @@ class ImportBatchService
                     'total_rows' => $totalRows,
                     'valid_rows' => $validRows,
                     'invalid_rows' => $invalidRows,
+
                     'processed_rows' => 0,
                     'successful_rows' => 0,
                     'failed_rows' => 0,
                     'skipped_rows' => 0,
+
                     'status' => 'PROCESSING',
                     'error_message' => null,
                     'failed_at' => null,
@@ -255,7 +343,7 @@ class ImportBatchService
             /*
              * Remove partially staged rows and mark the batch failed.
              *
-             * Only the batch that is still VALIDATING can be changed
+             * Only a batch that is still VALIDATING can be changed
              * by this failure handler.
              */
             DB::transaction(function () use (
@@ -267,7 +355,10 @@ class ImportBatchService
                     ->lockForUpdate()
                     ->first();
 
-                if (!$lockedBatch || $lockedBatch->status !== 'VALIDATING') {
+                if (
+                    !$lockedBatch ||
+                    $lockedBatch->status !== 'VALIDATING'
+                ) {
                     return;
                 }
 
@@ -320,7 +411,7 @@ class ImportBatchService
     {
         return array_map(function ($header): string {
             $header = trim((string) $header);
-            $header = mb_strtolower($header);
+            $header = mb_strtolower($header, 'UTF-8');
 
             return preg_replace('/[^a-z0-9]/', '', $header) ?? '';
         }, $headers);
@@ -333,40 +424,48 @@ class ImportBatchService
         array $headers,
         string $importType
     ): void {
-        $requiredColumns = match ($importType) {
-            'MASTER' => self::REQUIRED_MASTER_COLUMNS,
-            'PAID' => ['tin'],
+        $requiredColumns = self::REQUIRED_COLUMNS[$importType] ?? null;
 
-            default => throw new RuntimeException(
+        if ($requiredColumns === null) {
+            throw new RuntimeException(
                 'Unsupported import type: ' . $importType
-            ),
-        };
+            );
+        }
+
+        $columnAliases = [
+            'tin' => [
+                'tin',
+                'taxidentificationnumber',
+            ],
+
+            'license_number' => [
+                'licensenumber',
+                'licenseno',
+                'licensenum',
+                'businesslicensenumber',
+                'tradelicensenumber',
+                'license',
+            ],
+
+            'business_name' => [
+                'businessname',
+                'business',
+                'tradename',
+            ],
+
+            'phone_number' => [
+                'phonenumber',
+                'phone',
+                'mobilenumber',
+                'mobile',
+                'managerphone',
+            ],
+        ];
 
         $missing = [];
 
         foreach ($requiredColumns as $column) {
-            $aliases = match ($column) {
-                'tin' => [
-                    'tin',
-                    'taxidentificationnumber',
-                ],
-
-                'business_name' => [
-                    'businessname',
-                    'business',
-                    'tradename',
-                ],
-
-                'phone_number' => [
-                    'phonenumber',
-                    'phone',
-                    'mobilenumber',
-                    'mobile',
-                    'managerphone',
-                ],
-
-                default => [$column],
-            };
+            $aliases = $columnAliases[$column] ?? [$column];
 
             if (!array_intersect($aliases, $headers)) {
                 $missing[] = $column;
@@ -376,22 +475,26 @@ class ImportBatchService
         if ($missing !== []) {
             throw ValidationException::withMessages([
                 'headers' => [
-                    'Missing required columns: ' . implode(', ', $missing),
+                    'Missing required columns: '
+                        . implode(', ', $missing),
                 ],
             ]);
         }
     }
 
     /**
-     * Map a spreadsheet row to normalized trader fields.
+     * Map a spreadsheet row to normalized import fields.
      *
      * Supports:
+     * - TIN
+     * - License number
+     * - Business name
+     * - Phone number
      * - first_name + middle_name + last_name
      * - owner_name
      * - manager_name
      *
      * Separate name fields are combined into owner_name.
-     * A supplied combined name is used when separate names are empty.
      */
     private function mapRow(
         array $headers,
@@ -448,6 +551,15 @@ class ImportBatchService
                 'taxidentificationnumber',
             ]),
 
+            'license_number' => $this->firstValue($mapped, [
+                'licensenumber',
+                'licenseno',
+                'licensenum',
+                'businesslicensenumber',
+                'tradelicensenumber',
+                'license',
+            ]),
+
             'business_name' => $this->firstValue($mapped, [
                 'businessname',
                 'business',
@@ -488,7 +600,7 @@ class ImportBatchService
     }
 
     /**
-     * Validate a normalized trader row.
+     * Validate a normalized import row.
      */
     private function validateRow(
         array $row,
@@ -496,28 +608,57 @@ class ImportBatchService
     ): array {
         $errors = [];
 
-        if (empty($row['tin'])) {
+        $tin = $row['tin'] ?? null;
+        $licenseNumber = $row['license_number'] ?? null;
+
+        if ($tin === null || trim($tin) === '') {
             $errors[] = 'TIN is required.';
-        } elseif (mb_strlen($row['tin']) > 50) {
-            $errors[] = 'TIN must not exceed 50 characters.';
+        } elseif (!preg_match('/^[0-9]{10}$/', $tin)) {
+            $errors[] = 'TIN must contain exactly 10 digits.';
+        }
+
+        if (
+            $licenseNumber === null ||
+            trim($licenseNumber) === ''
+        ) {
+            $errors[] = 'License number is required.';
+        } elseif (
+            mb_strlen($licenseNumber, 'UTF-8')
+            > self::MAX_LICENSE_NUMBER_LENGTH
+        ) {
+            $errors[] = 'License number must not exceed 100 characters.';
         }
 
         if ($importType === 'MASTER') {
-            if (empty($row['business_name'])) {
+            $businessName = $row['business_name'] ?? null;
+            $phoneNumber = $row['phone_number'] ?? null;
+            $ownerName = $row['owner_name'] ?? null;
+
+            if (
+                $businessName === null ||
+                trim($businessName) === ''
+            ) {
                 $errors[] = 'Business name is required.';
-            } elseif (mb_strlen($row['business_name']) > 255) {
+            } elseif (
+                mb_strlen($businessName, 'UTF-8')
+                > self::MAX_BUSINESS_NAME_LENGTH
+            ) {
                 $errors[] = 'Business name must not exceed 255 characters.';
             }
 
-            if (empty($row['phone_number'])) {
+            if (
+                $phoneNumber === null ||
+                trim($phoneNumber) === ''
+            ) {
                 $errors[] = 'Phone number is required.';
-            } elseif (!$this->isValidPhoneNumber($row['phone_number'])) {
+            } elseif (!$this->isValidPhoneNumber($phoneNumber)) {
                 $errors[] = 'Phone number format is invalid.';
             }
 
             if (
-                !empty($row['owner_name']) &&
-                mb_strlen($row['owner_name']) > 255
+                $ownerName !== null &&
+                mb_strlen($ownerName, 'UTF-8')
+                > self::MAX_OWNER_NAME_LENGTH
             ) {
                 $errors[] = 'Owner name must not exceed 255 characters.';
             }
@@ -527,20 +668,48 @@ class ImportBatchService
     }
 
     /**
+     * Generate a collision-safe key for a normalized TIN + license pair.
+     */
+    private function licensePairKey(
+        string $tin,
+        string $licenseNumber
+    ): string {
+        $normalizedTin = TinNormalizer::normalize($tin);
+
+        if ($normalizedTin === null) {
+            throw new RuntimeException(
+                'Cannot generate a license pair key for an invalid TIN.'
+            );
+        }
+
+        return 'license:' . hash(
+            'sha256',
+            $normalizedTin . "\0" . trim($licenseNumber)
+        );
+    }
+
+    /**
      * Basic phone number validation.
+     *
+     * Accepts 7–20 digits, optionally starting with +.
+     * This is a trader data format check, not OTP validation.
      */
     private function isValidPhoneNumber(string $phone): bool
     {
-        $normalized = preg_replace('/[\s\-()]/', '', $phone);
+        $normalized = preg_replace(
+            '/[\s\-()]/',
+            '',
+            trim($phone)
+        );
 
-        return (bool) preg_match(
+        return $normalized !== null && (bool) preg_match(
             '/^\+?[0-9]{7,20}$/',
             $normalized
         );
     }
 
     /**
-     * Preserve the original spreadsheet column values for audit.
+     * Preserve original spreadsheet values for audit.
      */
     private function mapRawRow(
         array $headers,

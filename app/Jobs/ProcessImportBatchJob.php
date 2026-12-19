@@ -3,12 +3,10 @@
 namespace App\Jobs;
 
 use App\Models\ImportBatch;
-use App\Modules\Import\Services\ImportProcessingService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
-use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Queue\SerializesModels;
 use Throwable;
 
@@ -19,25 +17,13 @@ class ProcessImportBatchJob implements ShouldQueue
     use Queueable;
     use SerializesModels;
 
-    /**
-     * Maximum number of attempts.
-     */
     public int $tries = 3;
 
-    /**
-     * Maximum execution time in seconds.
-     */
-    public int $timeout = 900;
+    public int $timeout = 120;
 
-    /**
-     * Retry delays in seconds.
-     */
-    public array $backoff = [10, 30, 60];
-
-    /**
-     * Do not retry jobs that exceed the timeout.
-     */
     public bool $failOnTimeout = true;
+
+    public array $backoff = [10, 30, 60];
 
     public function __construct(
         public string $batchId
@@ -46,49 +32,24 @@ class ProcessImportBatchJob implements ShouldQueue
     }
 
     /**
-     * Prevent concurrent processing of the same import batch.
+     * Start the chunk-processing and finalization chain.
      */
-    public function middleware(): array
+    public function handle(): void
     {
-        return [
-            (new WithoutOverlapping(
-                "import-batch:{$this->batchId}"
-            ))
-                ->releaseAfter(10)
-                ->expireAfter(1200),
-        ];
-    }
-
-    /**
-     * Process one chunk and schedule the next chunk if necessary.
-     */
-    public function handle(
-        ImportProcessingService $processingService
-    ): void {
         $batch = ImportBatch::query()
             ->find($this->batchId);
 
-        if (!$batch) {
+        if (!$batch || $batch->status !== 'PROCESSING') {
             return;
         }
 
-        // Do not process batches that are no longer processing.
-        if ($batch->status !== 'PROCESSING') {
-            return;
-        }
-
-        $batch = $processingService->processNextChunk($batch);
-
-        // Schedule another job only when valid rows remain.
-        if ($batch->status === 'PROCESSING') {
-            self::dispatch($this->batchId)
-                ->onQueue('imports')
-                ->delay(now()->addSecond());
-        }
+        ProcessImportChunkJob::dispatch($this->batchId)
+            ->onQueue('imports')
+            ->afterCommit();
     }
 
     /**
-     * Handle a permanently failed job.
+     * Handle a permanently failed launcher job.
      */
     public function failed(?Throwable $exception): void
     {

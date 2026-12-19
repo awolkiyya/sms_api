@@ -9,22 +9,12 @@ class ImportRow extends Model
 {
     protected $table = 'import_rows';
 
-    protected $primaryKey = 'id';
-
-    public $incrementing = true;
-
-    protected $keyType = 'int';
-
-    /*
-    |--------------------------------------------------------------------------
-    | Mass Assignment
-    |--------------------------------------------------------------------------
-    */
-
     protected $fillable = [
         'import_batch_id',
         'row_number',
         'tin',
+        'license_number',
+        'duplicate_of_row_number',
         'business_name',
         'owner_name',
         'phone_number',
@@ -36,33 +26,17 @@ class ImportRow extends Model
         'processed_at',
     ];
 
-    /*
-    |--------------------------------------------------------------------------
-    | Attribute Casting
-    |--------------------------------------------------------------------------
-    */
-
     protected function casts(): array
     {
         return [
             'row_number' => 'integer',
-
+            'duplicate_of_row_number' => 'integer',
             'raw_data' => 'array',
             'validation_errors' => 'array',
-
             'processed_at' => 'datetime',
         ];
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Relationships
-    |--------------------------------------------------------------------------
-    */
-
-    /**
-     * Import batch to which this row belongs.
-     */
     public function importBatch(): BelongsTo
     {
         return $this->belongsTo(

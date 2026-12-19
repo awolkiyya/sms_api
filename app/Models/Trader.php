@@ -21,15 +21,8 @@ class Trader extends Model
 
     protected $fillable = [
         'tin',
-        'business_name',
         'owner_name',
         'phone_number',
-
-        // Business location
-        'city',
-        'subcity',
-        'wereda',
-
         'last_imported_at',
     ];
 
@@ -40,9 +33,15 @@ class Trader extends Model
         ];
     }
 
-    /**
-     * Annual registrations belonging to this trader.
-     */
+    public function licenses(): HasMany
+    {
+        return $this->hasMany(
+            TraderLicense::class,
+            'trader_id',
+            'id'
+        );
+    }
+
     public function annualTraders(): HasMany
     {
         return $this->hasMany(
@@ -52,10 +51,6 @@ class Trader extends Model
         );
     }
 
-    /**
-     * SMS campaign recipients associated with this trader
-     * through annual trader registrations.
-     */
     public function smsCampaignRecipients(): HasManyThrough
     {
         return $this->hasManyThrough(

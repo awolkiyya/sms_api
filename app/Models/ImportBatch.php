@@ -19,12 +19,6 @@ class ImportBatch extends Model
 
     protected $keyType = 'string';
 
-    /*
-    |--------------------------------------------------------------------------
-    | Mass Assignment
-    |--------------------------------------------------------------------------
-    */
-
     protected $fillable = [
         'batch_number',
         'upload_id',
@@ -42,18 +36,10 @@ class ImportBatch extends Model
         'metadata',
         'error_message',
         'imported_by',
-        'verified_at',
-        'verified_by',
         'started_at',
         'completed_at',
         'failed_at',
     ];
-
-    /*
-    |--------------------------------------------------------------------------
-    | Attribute Casting
-    |--------------------------------------------------------------------------
-    */
 
     protected function casts(): array
     {
@@ -68,18 +54,11 @@ class ImportBatch extends Model
 
             'metadata' => 'array',
 
-            'verified_at' => 'datetime',
             'started_at' => 'datetime',
             'completed_at' => 'datetime',
             'failed_at' => 'datetime',
         ];
     }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Relationships
-    |--------------------------------------------------------------------------
-    */
 
     /**
      * Original upload associated with this batch.
@@ -126,30 +105,7 @@ class ImportBatch extends Model
     }
 
     /**
-     * User who verified the import.
-     */
-    public function verifiedBy(): BelongsTo
-    {
-        return $this->belongsTo(
-            User::class,
-            'verified_by',
-            'id'
-        );
-    }
-
-    /**
-     * Backward-compatible alias for verifiedBy().
-     */
-    public function verifier(): BelongsTo
-    {
-        return $this->verifiedBy();
-    }
-
-    /**
      * Rows staged from the imported file.
-     *
-     * The foreign key is import_batch_id,
-     * as defined in the import_rows migration.
      */
     public function rows(): HasMany
     {

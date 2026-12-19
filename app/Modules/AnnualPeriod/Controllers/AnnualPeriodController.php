@@ -69,13 +69,6 @@ class AnnualPeriodController extends Controller
             $annualPeriod->id
         );
 
-        $period->loadCount([
-            'annualTraders',
-            'activeAnnualTraders',
-            'paidAnnualTraders',
-            'unpaidAnnualTraders',
-        ]);
-
         return ApiResponse::success(
             new AnnualPeriodResource($period),
             'Annual period retrieved successfully.'
@@ -117,7 +110,7 @@ class AnnualPeriodController extends Controller
     }
 
     /**
-     * Close an annual period.
+     * Close an active annual period.
      */
     public function close(
         AnnualPeriod $annualPeriod
@@ -133,7 +126,7 @@ class AnnualPeriodController extends Controller
     }
 
     /**
-     * Archive an annual period.
+     * Archive a closed annual period.
      */
     public function archive(
         AnnualPeriod $annualPeriod

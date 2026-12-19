@@ -21,7 +21,12 @@ class SmsCampaignRecipientCreationService
     ) {}
 
     /**
-     * Generate campaign recipients in bounded chunks.
+     * Generate one recipient per trader in bounded chunks.
+     *
+     * Each recipient stores:
+     * - Trader identity snapshots.
+     * - Phone number snapshot.
+     * - Total unpaid licenses count.
      *
      * Returns:
      * - int: Total recipients when generation is complete.
@@ -71,13 +76,35 @@ class SmsCampaignRecipientCreationService
                             continue;
                         }
 
+                        $unpaidLicensesCount = (int) (
+                            $annualTrader->unpaid_licenses_count ?? 0
+                        );
+
+                        // A recipient represents a trader, not a license.
+                        // Only traders with at least one unpaid license
+                        // should be selected.
+                        if ($unpaidLicensesCount < 1) {
+                            continue;
+                        }
+
                         $records[] = [
                             'id' => (string) Str::uuid(),
                             'campaign_id' => $campaignId,
                             'annual_trader_id' => $annualTrader->id,
+
+                            // Historical identity snapshots.
+                            'tin_snapshot' => $trader->tin,
+                            'business_name_snapshot' => $trader->business_name,
+                            'owner_name_snapshot' => $trader->owner_name,
+
+                            // One phone number and one SMS per trader.
                             'phone_number_snapshot' => trim(
                                 $trader->phone_number
                             ),
+
+                            // Total unpaid licenses belonging to this trader.
+                            'unpaid_licenses_count' => $unpaidLicensesCount,
+
                             'delivery_status' => SmsCampaignRecipient::STATUS_PENDING,
                             'provider_message_id' => null,
                             'error_message' => null,

@@ -4,6 +4,7 @@ namespace App\Modules\Dashboard\Services;
 
 use App\Models\AnnualPeriod;
 use App\Models\AnnualTrader;
+use App\Models\AnnualTraderLicense;
 use App\Models\SmsCampaignRecipient;
 use App\Models\Trader;
 use Illuminate\Support\Collection;
@@ -44,11 +45,6 @@ class DashboardService
 
     /**
      * Resolve the selected annual period.
-     *
-     * Priority:
-     * 1. Explicitly requested period.
-     * 2. Active annual period.
-     * 3. Most recent annual period.
      */
     private function resolveSelectedPeriod(
         Collection $annualPeriods,
@@ -85,7 +81,7 @@ class DashboardService
     }
 
     /**
-     * Format the selected annual period.
+     * Format the selected period.
      */
     private function formatSelectedPeriod(AnnualPeriod $period): array
     {
@@ -98,6 +94,9 @@ class DashboardService
 
     /**
      * Calculate dashboard statistics.
+     *
+     * Payment statistics count annual traders with at least
+     * one license in the corresponding payment status.
      */
     private function getStatistics(?AnnualPeriod $period): array
     {
@@ -113,16 +112,37 @@ class DashboardService
             ];
         }
 
+        $paidStatus = AnnualTraderLicense::PAYMENT_PAID;
+        $unpaidStatus = AnnualTraderLicense::PAYMENT_UNPAID;
+
         $annualTraderStatistics = AnnualTrader::query()
             ->where('annual_period_id', $period->id)
             ->selectRaw('COUNT(*) AS total')
             ->selectRaw(
-                "COUNT(*) FILTER (WHERE payment_status = ?) AS paid",
-                ['PAID']
+                "
+                COUNT(*) FILTER (
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM annual_trader_licenses AS atl
+                        WHERE atl.annual_trader_id = annual_traders.id
+                            AND atl.payment_status = ?
+                    )
+                ) AS paid
+                ",
+                [$paidStatus]
             )
             ->selectRaw(
-                "COUNT(*) FILTER (WHERE payment_status = ?) AS unpaid",
-                ['UNPAID']
+                "
+                COUNT(*) FILTER (
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM annual_trader_licenses AS atl
+                        WHERE atl.annual_trader_id = annual_traders.id
+                            AND atl.payment_status = ?
+                    )
+                ) AS unpaid
+                ",
+                [$unpaidStatus]
             )
             ->first();
 
@@ -135,9 +155,13 @@ class DashboardService
 
         return [
             'total_traders' => $totalTraders,
+
             'annual_traders' => (int) ($annualTraderStatistics->total ?? 0),
+
             'paid_traders' => (int) ($annualTraderStatistics->paid ?? 0),
+
             'unpaid_traders' => (int) ($annualTraderStatistics->unpaid ?? 0),
+
             'sms_submitted' => $smsSubmitted,
         ];
     }

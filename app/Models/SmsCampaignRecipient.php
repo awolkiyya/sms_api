@@ -50,8 +50,19 @@ class SmsCampaignRecipient extends Model
 
     protected $fillable = [
         'campaign_id',
+
+        // Historical reference only; no foreign key.
         'annual_trader_id',
+
+        // Historical recipient identity snapshots.
+        'tin_snapshot',
+        'business_name_snapshot',
+        'owner_name_snapshot',
+
+        // Actual destination used for SMS delivery.
         'phone_number_snapshot',
+
+        // Delivery information.
         'delivery_status',
         'provider_message_id',
         'error_message',
@@ -100,17 +111,6 @@ class SmsCampaignRecipient extends Model
         return $this->belongsTo(
             SmsCampaign::class,
             'campaign_id'
-        );
-    }
-
-    /**
-     * Annual trader associated with this recipient.
-     */
-    public function annualTrader(): BelongsTo
-    {
-        return $this->belongsTo(
-            AnnualTrader::class,
-            'annual_trader_id'
         );
     }
 

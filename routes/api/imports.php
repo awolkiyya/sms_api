@@ -16,14 +16,12 @@ use Illuminate\Support\Facades\Route;
 |   GET    /uploads/{uploadId}
 |   POST   /uploads/{uploadId}/chunks/{chunkIndex}
 |   POST   /uploads/{uploadId}/complete
+|   DELETE /uploads/{uploadId}
 |
 | Import Batches:
 |   GET    /
 |   GET    /{batchId}
 |   GET    /{batchId}/preview
-|
-| Processing:
-|   Automatic after file validation and row staging.
 |
 | Authentication:
 |   Laravel Sanctum
@@ -55,7 +53,6 @@ Route::prefix('imports')
                 ->name('uploads.show');
 
             // Upload an individual file chunk.
-            // POST is required for PHP multipart/form-data parsing.
             Route::post(
                 '/uploads/{uploadId}/chunks/{chunkIndex}',
                 'uploadChunk'
@@ -68,6 +65,11 @@ Route::prefix('imports')
             Route::post('/uploads/{uploadId}/complete', 'complete')
                 ->whereUuid('uploadId')
                 ->name('uploads.complete');
+
+            // Discard an eligible upload session.
+            Route::delete('/uploads/{uploadId}', 'destroy')
+                ->whereUuid('uploadId')
+                ->name('uploads.destroy');
         });
 
         /*

@@ -35,27 +35,25 @@ class StageImportRowsJob implements ShouldQueue
     public array $backoff = [30, 60, 120, 300];
 
     public function __construct(
-        public string $batchId
+        public readonly string $batchId
     ) {
         $this->onQueue('imports');
     }
 
     /**
-     * Prevent simultaneous staging of the same import batch.
+     * Prevent concurrent staging of the same import batch.
      */
     public function middleware(): array
     {
         return [
-            (new WithoutOverlapping(
-                "import-staging:{$this->batchId}"
-            ))
+            (new WithoutOverlapping("import-staging:{$this->batchId}"))
                 ->releaseAfter(60)
                 ->expireAfter(3700),
         ];
     }
 
     /**
-     * Read, validate, stage, and automatically start processing.
+     * Read, validate, stage, and start processing the import.
      */
     public function handle(
         ImportValidationService $validationService
@@ -74,8 +72,8 @@ class StageImportRowsJob implements ShouldQueue
 
         /*
          * Recovery:
-         * If staging completed but processing dispatch was interrupted,
-         * dispatch the processing job again.
+         * If staging already completed and the batch moved to
+         * PROCESSING, resume processing instead of staging again.
          */
         if ($batch->status === 'PROCESSING') {
             ProcessImportChunkJob::dispatch($this->batchId)
@@ -88,51 +86,35 @@ class StageImportRowsJob implements ShouldQueue
             return;
         }
 
+        /*
+         * Validate the file before deleting previously staged rows.
+         */
+        $reader = $validationService->validateFile($batch);
+
         $upload = $batch->upload;
 
-        if (
-            !$upload ||
-            !$upload->file_path ||
-            !$upload->disk
-        ) {
+        if (!$upload || !$upload->file_path || !$upload->disk) {
             throw new RuntimeException(
                 'The assembled import file is unavailable.'
             );
         }
 
-        $disk = Storage::disk($upload->disk);
-
-        if (!$disk->exists($upload->file_path)) {
-            throw new RuntimeException(
-                'The assembled import file does not exist.'
-            );
-        }
-
-        $filePath = $disk->path($upload->file_path);
-
-        if (!is_file($filePath) || !is_readable($filePath)) {
-            throw new RuntimeException(
-                'The assembled import file cannot be read.'
-            );
-        }
+        $filePath = $this->resolveFilePath($upload);
 
         /*
-         * Remove partial staging rows from a previous failed attempt.
+         * Start a fresh staging attempt.
          */
         if (!$this->prepareStaging()) {
             return;
         }
 
-        $reader = $validationService->validateFile($batch);
-
         $rows = [];
-
         $stagedCount = 0;
 
         foreach ($reader->read($filePath) as $record) {
             if (
                 !is_array($record) ||
-                !isset($record['row_number']) ||
+                !array_key_exists('row_number', $record) ||
                 !isset($record['data']) ||
                 !is_array($record['data'])
             ) {
@@ -141,27 +123,41 @@ class StageImportRowsJob implements ShouldQueue
                 );
             }
 
-            $rowNumber = (int) $record['row_number'];
+            $rowNumber = filter_var(
+                $record['row_number'],
+                FILTER_VALIDATE_INT
+            );
 
-            $rawData = $record['data'];
+            if ($rowNumber === false || $rowNumber < 1) {
+                throw new RuntimeException(
+                    'The import reader returned an invalid row number.'
+                );
+            }
 
             /*
-             * Normalize source column names.
+             * Normalize source headers and aliases.
              *
-             * Supports:
-             * - First, middle, and last names.
-             * - City, subcity, and wereda location fields.
-             *
-             * Original source values are retained in raw_data.
+             * Examples:
+             * license_no -> license_number
+             * firstname -> first_name
+             * middlename -> middle_name
+             * lastname -> last_name
              */
-            $rawData = $this->normalizeImportColumns($rawData);
+            $rawData = $this->normalizeImportColumns(
+                $record['data'],
+                $validationService
+            );
 
+            /*
+             * Validate the normalized row.
+             */
             $result = $validationService->validateRow(
                 $batch,
                 $rawData
             );
 
             if (
+                !is_array($result) ||
                 !isset($result['data']) ||
                 !is_array($result['data']) ||
                 !isset($result['errors']) ||
@@ -173,57 +169,57 @@ class StageImportRowsJob implements ShouldQueue
             }
 
             $data = $result['data'];
-
             $errors = $result['errors'];
 
             /*
-             * Explicitly construct owner_name if the validation
-             * service did not return it.
+             * Extract normalized fields.
              */
-            $ownerName = $this->resolveOwnerName(
-                $rawData,
-                $data['owner_name'] ?? null
-            );
+            $tin = $data['tin'] ?? null;
 
-            $data['owner_name'] = $ownerName;
+            $licenseNumber = $data['license_number'] ?? null;
+
+            $businessName = $data['business_name'] ?? null;
+
+            $ownerName = $data['owner_name'] ?? null;
+
+            $phoneNumber = $data['phone_number'] ?? null;
+
+            $city = $data['city'] ?? null;
+
+            $subcity = $data['subcity'] ?? null;
+
+            $wereda = $data['wereda'] ?? null;
 
             /*
-             * Log name mapping for diagnosis.
+             * Update raw_data with canonical normalized values.
+             *
+             * Keep original name components for auditing.
              */
-            if ($batch->import_type === 'MASTER') {
-                Log::debug('Import owner name mapping.', [
-                    'batch_id' => $this->batchId,
-                    'row_number' => $rowNumber,
-                    'first_name' => $rawData['first_name'] ?? null,
-                    'middle_name' => $rawData['middle_name'] ?? null,
-                    'last_name' => $rawData['last_name'] ?? null,
-                    'owner_name' => $ownerName,
-                ]);
-            }
+            $rawData['tin'] = $tin;
+            $rawData['license_number'] = $licenseNumber;
+            $rawData['business_name'] = $businessName;
+            $rawData['owner_name'] = $ownerName;
+            $rawData['phone_number'] = $phoneNumber;
+            $rawData['city'] = $city;
+            $rawData['subcity'] = $subcity;
+            $rawData['wereda'] = $wereda;
 
             /*
-             * Normalize TIN before storing it.
+             * Build a database-ready staging row.
              */
-            $tinValue = $data['tin'] ?? null;
-
-            $tin = is_scalar($tinValue)
-                ? strtoupper(trim((string) $tinValue))
-                : null;
-
-            $tin = $tin !== '' ? $tin : null;
-
             $rows[] = [
                 'import_batch_id' => $batch->id,
                 'row_number' => $rowNumber,
-                'tin' => $tin,
-                'business_name' => $data['business_name'] ?? null,
-                'owner_name' => $ownerName,
-                'phone_number' => $data['phone_number'] ?? null,
 
-                /*
-                 * Keep the complete normalized source row.
-                 * This includes city, subcity, and wereda.
-                 */
+                'tin' => $tin,
+                'license_number' => $licenseNumber,
+
+                'duplicate_of_row_number' => null,
+
+                'business_name' => $businessName,
+                'owner_name' => $ownerName,
+                'phone_number' => $phoneNumber,
+
                 'raw_data' => json_encode(
                     $rawData,
                     JSON_UNESCAPED_UNICODE |
@@ -247,30 +243,46 @@ class StageImportRowsJob implements ShouldQueue
                 'processing_status' => 'PENDING',
                 'processing_error' => null,
                 'processed_at' => null,
+
                 'created_at' => now(),
                 'updated_at' => now(),
             ];
 
+            /*
+             * Insert bounded groups to control memory usage.
+             */
             if (count($rows) >= self::BATCH_SIZE) {
                 $this->insertRows($rows);
 
                 $stagedCount += count($rows);
-
                 $rows = [];
             }
         }
 
-        if (!empty($rows)) {
+        /*
+         * Insert remaining rows.
+         */
+        if ($rows !== []) {
             $this->insertRows($rows);
 
             $stagedCount += count($rows);
         }
 
         /*
-         * Detect repeated TINs using PostgreSQL.
+         * PAID and UNPAID imports:
+         *
+         * A trader may have multiple licenses.
+         * Duplicate detection therefore uses TIN + license_number.
+         *
+         * MASTER imports deliberately preserve multiple licenses.
          */
-        $this->markDuplicateTins();
+        if (in_array($batch->import_type, ['PAID', 'UNPAID'], true)) {
+            $this->markDuplicateTinLicensePairs();
+        }
 
+        /*
+         * Recalculate authoritative statistics.
+         */
         $statistics = $this->calculateStatistics();
 
         if ($statistics['total_rows'] === 0) {
@@ -281,185 +293,99 @@ class StageImportRowsJob implements ShouldQueue
 
         Log::info('Import rows staged successfully.', [
             'batch_id' => $this->batchId,
+            'import_type' => $batch->import_type,
             'staged_rows' => $stagedCount,
             'total_rows' => $statistics['total_rows'],
             'valid_rows' => $statistics['valid_rows'],
             'invalid_rows' => $statistics['invalid_rows'],
+            'duplicate_rows' => $statistics['duplicate_rows'],
         ]);
 
-        /*
-         * Finalize staging and automatically start processing.
-         */
         $this->finalizeStaging($statistics);
     }
 
     /**
-     * Normalize import column names.
-     *
-     * Supports common variations in source Excel/CSV headers.
+     * Resolve and verify the assembled file path.
      */
-    private function normalizeImportColumns(array $row): array
+    private function resolveFilePath($upload): string
     {
-        $aliases = [
-            /*
-             * Owner name columns.
-             */
-            'first_name' => [
-                'first_name',
-                'firstname',
-                'f_name',
-                'fname',
-                'first',
-            ],
+        $disk = Storage::disk($upload->disk);
 
-            'middle_name' => [
-                'middle_name',
-                'middlename',
-                'm_name',
-                'mname',
-                'middle',
-            ],
+        if (!$disk->exists($upload->file_path)) {
+            throw new RuntimeException(
+                'The assembled import file does not exist.'
+            );
+        }
 
-            'last_name' => [
-                'last_name',
-                'lastname',
-                'l_name',
-                'lname',
-                'last',
-            ],
+        if (!method_exists($disk, 'path')) {
+            throw new RuntimeException(
+                'Import staging requires a local filesystem disk.'
+            );
+        }
 
-            /*
-             * Trader location columns.
-             */
-            'city' => [
-                'city',
-                'town',
-                'city_name',
-                'town_name',
-            ],
+        $filePath = $disk->path($upload->file_path);
 
-            'subcity' => [
-                'subcity',
-                'sub_city',
-                'sub_city_name',
-                'subcity_name',
-                'sub_city_name',
-            ],
+        if (!is_file($filePath) || !is_readable($filePath)) {
+            throw new RuntimeException(
+                'The assembled import file cannot be read.'
+            );
+        }
 
-            'wereda' => [
-                'wereda',
-                'woreda',
-                'wereda_number',
-                'woreda_number',
-                'wereda_no',
-                'woreda_no',
-                'wereda_name',
-                'woreda_name',
-            ],
-        ];
+        return $filePath;
+    }
 
-        foreach ($aliases as $target => $keys) {
-            if (
-                isset($row[$target]) &&
-                trim((string) $row[$target]) !== ''
-            ) {
+    /**
+     * Normalize source column names and aliases.
+     */
+    private function normalizeImportColumns(
+        array $row,
+        ImportValidationService $validationService
+    ): array {
+        $normalized = [];
+
+        foreach ($row as $key => $value) {
+            $canonicalKey = $validationService->normalizeHeaderName(
+                (string) $key
+            );
+
+            if ($canonicalKey === '') {
                 continue;
             }
 
-            foreach ($keys as $key) {
-                if (
-                    isset($row[$key]) &&
-                    is_scalar($row[$key]) &&
-                    trim((string) $row[$key]) !== ''
-                ) {
-                    $row[$target] = $row[$key];
+            if (!array_key_exists($canonicalKey, $normalized)) {
+                $normalized[$canonicalKey] = $value;
 
-                    break;
-                }
+                continue;
+            }
+
+            /*
+             * Prefer a non-empty value over an empty value.
+             */
+            if (
+                $this->isBlankValue($normalized[$canonicalKey]) &&
+                !$this->isBlankValue($value)
+            ) {
+                $normalized[$canonicalKey] = $value;
             }
         }
 
-        return $row;
+        return $normalized;
     }
 
     /**
-     * Resolve the final owner name.
-     *
-     * Separate Excel name columns take precedence.
+     * Determine whether a source value is empty.
      */
-    private function resolveOwnerName(
-        array $rawData,
-        mixed $validatedOwnerName
-    ): ?string {
-        $firstName = $this->normalizeNameValue(
-            $rawData['first_name'] ?? null
-        );
-
-        $middleName = $this->normalizeNameValue(
-            $rawData['middle_name'] ?? null
-        );
-
-        $lastName = $this->normalizeNameValue(
-            $rawData['last_name'] ?? null
-        );
-
-        $parts = array_filter(
-            [
-                $firstName,
-                $middleName,
-                $lastName,
-            ],
-            fn ($value) => $value !== null
-        );
-
-        if (!empty($parts)) {
-            return implode(' ', $parts);
-        }
-
-        if (is_scalar($validatedOwnerName)) {
-            $validatedOwnerName = trim(
-                (string) $validatedOwnerName
-            );
-
-            if ($validatedOwnerName !== '') {
-                return $validatedOwnerName;
-            }
-        }
-
-        /*
-         * Support combined-name source columns.
-         */
-        foreach ([
-            'owner_name',
-            'owner_manager_name',
-            'manager_name',
-            'owner',
-            'manager',
-        ] as $key) {
-            $value = $this->normalizeNameValue(
-                $rawData[$key] ?? null
-            );
-
-            if ($value !== null) {
-                return $value;
-            }
-        }
-
-        return null;
-    }
-
-    /**
-     * Normalize a name value.
-     */
-    private function normalizeNameValue(mixed $value): ?string
+    private function isBlankValue(mixed $value): bool
     {
-        if (!is_scalar($value)) {
-            return null;
+        if ($value === null) {
+            return true;
         }
 
-        $value = trim((string) $value);
+        if (is_string($value)) {
+            return trim($value) === '';
+        }
 
-        return $value === '' ? null : $value;
+        return false;
     }
 
     /**
@@ -486,7 +412,7 @@ class StageImportRowsJob implements ShouldQueue
     }
 
     /**
-     * Insert one staged row batch.
+     * Insert a bounded group of staging rows.
      */
     private function insertRows(array $rows): void
     {
@@ -507,35 +433,51 @@ class StageImportRowsJob implements ShouldQueue
     }
 
     /**
-     * Mark repeated TINs as invalid using a PostgreSQL window query.
+     * Mark repeated TIN + license-number combinations as duplicate skips.
      *
-     * The first occurrence is retained.
-     * Every subsequent occurrence becomes INVALID.
+     * Only structurally VALID rows participate.
+     *
+     * The first occurrence remains:
+     * validation_status = VALID
+     * processing_status = PENDING
+     *
+     * Subsequent occurrences become:
+     * validation_status = VALID
+     * processing_status = SKIPPED
+     *
+     * duplicate_of_row_number records the first occurrence's row number.
+     *
+     * TIN comparison is case-insensitive and trims whitespace.
+     * License comparison trims whitespace but preserves leading zeros.
      */
-    private function markDuplicateTins(): void
+    private function markDuplicateTinLicensePairs(): void
     {
         $sql = <<<'SQL'
             WITH ranked_rows AS (
                 SELECT
                     id,
                     row_number,
-                    tin,
 
                     ROW_NUMBER() OVER (
-                        PARTITION BY tin
+                        PARTITION BY
+                            UPPER(BTRIM(tin)),
+                            BTRIM(license_number)
                         ORDER BY row_number ASC, id ASC
                     ) AS occurrence_number,
 
                     FIRST_VALUE(row_number) OVER (
-                        PARTITION BY tin
+                        PARTITION BY
+                            UPPER(BTRIM(tin)),
+                            BTRIM(license_number)
                         ORDER BY row_number ASC, id ASC
                     ) AS first_row_number
 
                 FROM import_rows
 
                 WHERE import_batch_id = ?
-                  AND tin IS NOT NULL
-                  AND BTRIM(tin) <> ''
+                  AND validation_status = 'VALID'
+                  AND NULLIF(BTRIM(tin), '') IS NOT NULL
+                  AND NULLIF(BTRIM(license_number), '') IS NOT NULL
             ),
 
             duplicate_rows AS (
@@ -549,32 +491,21 @@ class StageImportRowsJob implements ShouldQueue
             UPDATE import_rows AS target
 
             SET
-                validation_status = 'INVALID',
+                validation_status = 'VALID',
 
-                validation_errors =
-                    COALESCE(
-                        target.validation_errors,
-                        '{}'::jsonb
-                    )
-                    ||
-                    jsonb_build_object(
-                        'tin',
+                processing_status = 'SKIPPED',
 
-                        COALESCE(
-                            target.validation_errors -> 'tin',
-                            '[]'::jsonb
-                        )
-                        ||
-                        jsonb_build_array(
-                            'Duplicate TIN in this import file. '
-                            ||
-                            'First occurrence is row '
-                            ||
-                            duplicate_rows.first_row_number
-                            ||
-                            '.'
-                        )
-                    ),
+                duplicate_of_row_number =
+                    duplicate_rows.first_row_number,
+
+                processing_error =
+                    'DUPLICATE_PAIR: This TIN and license number '
+                    || 'combination already appeared in the import file. '
+                    || 'The first occurrence is Excel row '
+                    || duplicate_rows.first_row_number
+                    || '. This duplicate was skipped.',
+
+                processed_at = NOW(),
 
                 updated_at = NOW()
 
@@ -583,13 +514,11 @@ class StageImportRowsJob implements ShouldQueue
             WHERE target.id = duplicate_rows.id
         SQL;
 
-        DB::statement($sql, [
-            $this->batchId,
-        ]);
+        DB::statement($sql, [$this->batchId]);
     }
 
     /**
-     * Calculate staging statistics directly from PostgreSQL.
+     * Calculate authoritative staging statistics.
      */
     private function calculateStatistics(): array
     {
@@ -606,17 +535,23 @@ class StageImportRowsJob implements ShouldQueue
                     WHERE validation_status = 'INVALID'
                 ) AS invalid_rows
             ")
+            ->selectRaw("
+                COUNT(*) FILTER (
+                    WHERE duplicate_of_row_number IS NOT NULL
+                ) AS duplicate_rows
+            ")
             ->first();
 
         return [
             'total_rows' => (int) $statistics->total_rows,
             'valid_rows' => (int) $statistics->valid_rows,
             'invalid_rows' => (int) $statistics->invalid_rows,
+            'duplicate_rows' => (int) $statistics->duplicate_rows,
         ];
     }
 
     /**
-     * Finalize staging and dispatch automatic processing.
+     * Finalize staging and dispatch processing.
      */
     private function finalizeStaging(array $statistics): void
     {
@@ -645,6 +580,7 @@ class StageImportRowsJob implements ShouldQueue
                     'error_message' =>
                         'Import validation completed, but no valid rows were found.',
                     'failed_at' => $now,
+                    'completed_at' => null,
                 ]);
 
                 return;
@@ -665,9 +601,6 @@ class StageImportRowsJob implements ShouldQueue
                 'error_message' => null,
             ]);
 
-            /*
-             * Dispatch processing after the transaction commits.
-             */
             ProcessImportChunkJob::dispatch($this->batchId)
                 ->onQueue('imports')
                 ->afterCommit();
@@ -675,14 +608,23 @@ class StageImportRowsJob implements ShouldQueue
     }
 
     /**
-     * Mark the batch as failed after all queue attempts are exhausted.
+     * Mark the batch failed after all retries are exhausted.
+     *
+     * Never overwrite a batch that has already left VALIDATING.
      */
     private function markFailed(Throwable $exception): void
     {
-        ImportBatch::query()
-            ->whereKey($this->batchId)
-            ->where('status', 'VALIDATING')
-            ->update([
+        DB::transaction(function () use ($exception): void {
+            $batch = ImportBatch::query()
+                ->whereKey($this->batchId)
+                ->lockForUpdate()
+                ->first();
+
+            if (!$batch || $batch->status !== 'VALIDATING') {
+                return;
+            }
+
+            $batch->update([
                 'status' => 'FAILED',
                 'error_message' => mb_substr(
                     $exception->getMessage(),
@@ -690,7 +632,9 @@ class StageImportRowsJob implements ShouldQueue
                     5000
                 ),
                 'failed_at' => now(),
+                'completed_at' => null,
             ]);
+        });
     }
 
     /**
@@ -698,10 +642,26 @@ class StageImportRowsJob implements ShouldQueue
      */
     public function failed(?Throwable $exception): void
     {
-        $this->markFailed(
-            $exception ?? new RuntimeException(
-                'Import row staging failed.'
-            )
+        $exception ??= new RuntimeException(
+            'Import row staging failed.'
         );
+
+        try {
+            $this->markFailed($exception);
+        } catch (Throwable $failureException) {
+            Log::critical(
+                'Unable to mark import staging batch as failed.',
+                [
+                    'batch_id' => $this->batchId,
+                    'original_error' => $exception->getMessage(),
+                    'failure_error' => $failureException->getMessage(),
+                ]
+            );
+        }
+
+        Log::error('Import row staging permanently failed.', [
+            'batch_id' => $this->batchId,
+            'error' => $exception->getMessage(),
+        ]);
     }
 }

@@ -24,6 +24,7 @@ class SmsMessageBuilder
             'year',
             'payment_deadline',
             'remaining_days',
+            'unrenewed_license_count',
         ],
 
         'PENALTY_NOTICE' => [
@@ -53,9 +54,6 @@ class SmsMessageBuilder
             );
         }
 
-        /*
-         * Resolve the message template.
-         */
         $messageKey = self::MESSAGE_KEYS[$campaignType];
 
         $template = $templateOverride
@@ -67,14 +65,9 @@ class SmsMessageBuilder
             );
         }
 
-        /*
-         * Resolve required fields for this campaign type.
-         */
         $requiredFields = self::REQUIRED_FIELDS[$campaignType];
 
-        /*
-         * Validate that the template contains every required placeholder.
-         */
+        // Ensure every required placeholder exists in the template.
         foreach ($requiredFields as $field) {
             $placeholder = '{' . $field . '}';
 
@@ -85,9 +78,7 @@ class SmsMessageBuilder
             }
         }
 
-        /*
-         * Validate and prepare placeholder values.
-         */
+        // Validate and prepare placeholder values.
         $placeholders = [];
 
         foreach ($requiredFields as $field) {
@@ -101,28 +92,35 @@ class SmsMessageBuilder
                 );
             }
 
-            $placeholders['{' . $field . '}'] = trim(
-                (string) $data[$field]
-            );
+            $value = trim((string) $data[$field]);
+
+            // License count must be a non-negative integer.
+            if ($field === 'unrenewed_license_count') {
+                if (
+                    !ctype_digit($value)
+                    || (int) $value < 0
+                ) {
+                    throw new InvalidArgumentException(
+                        'The unrenewed license count must be a non-negative integer.'
+                    );
+                }
+
+                $value = (string) (int) $value;
+            }
+
+            $placeholders['{' . $field . '}'] = $value;
         }
 
-        /*
-         * Replace placeholders.
-         */
+        // Replace placeholders.
         $message = strtr($template, $placeholders);
 
-        /*
-         * Detect unresolved placeholders.
-         */
+        // Detect unresolved placeholders.
         if (preg_match('/\{[a-zA-Z0-9_]+\}/', $message, $matches)) {
             throw new RuntimeException(
                 'Unresolved SMS placeholder: ' . $matches[0]
             );
         }
 
-        /*
-         * Clean and validate the generated message.
-         */
         $message = trim($message);
 
         if ($message === '') {

@@ -2,6 +2,7 @@
 
 namespace App\Modules\Sms\Services;
 
+use App\Models\AnnualTraderLicense;
 use App\Models\SmsCampaign;
 use App\Models\SmsCampaignRecipient;
 use Illuminate\Support\Carbon;
@@ -38,7 +39,7 @@ class SmsCampaignRecipientMessageService
         $annualTrader = $recipient->annualTrader;
         $trader = $annualTrader?->trader;
 
-        if (!$campaign || !$annualPeriod || !$trader) {
+        if (!$campaign || !$annualPeriod || !$annualTrader || !$trader) {
             throw new RuntimeException(
                 'Recipient, campaign, annual period, or trader information is missing.'
             );
@@ -61,6 +62,18 @@ class SmsCampaignRecipientMessageService
         }
 
         /*
+         * Ensure the recipient belongs to the campaign's annual period.
+         */
+        if (
+            (string) $annualTrader->annual_period_id
+            !== (string) $campaign->annual_period_id
+        ) {
+            throw new RuntimeException(
+                'The recipient annual registration does not belong to the campaign annual period.'
+            );
+        }
+
+        /*
          * Use the saved campaign message template snapshot.
          */
         $template = $campaign->message_body;
@@ -72,33 +85,15 @@ class SmsCampaignRecipientMessageService
         }
 
         /*
-         * Resolve trader information.
-         *
-         * owner_name contains the complete owner/manager name.
-         * business_name contains the registered business name.
+         * Resolve owner/manager information.
          */
         $ownerName = trim(
             (string) ($trader->owner_name ?? '')
         );
 
-        $businessName = trim(
-            (string) ($trader->business_name ?? '')
-        );
-
-        /*
-         * Do not substitute the business name for the owner name.
-         * An incomplete record should fail rather than send
-         * a misleading personalized greeting.
-         */
         if ($ownerName === '') {
             throw new RuntimeException(
                 "Trader owner name is missing for trader ID: {$trader->id}."
-            );
-        }
-
-        if ($businessName === '') {
-            throw new RuntimeException(
-                "Trader business name is missing for trader ID: {$trader->id}."
             );
         }
 
@@ -128,29 +123,61 @@ class SmsCampaignRecipientMessageService
         );
 
         /*
-         * Calculate remaining calendar days.
-         */
-        $remainingDays = $this->calculateRemainingDays(
-            $paymentDeadlineDate
-        );
-
-        /*
-         * Build message placeholders.
+         * Build common placeholders.
          */
         $placeholders = [
             'owner_manager_name' => $ownerName,
-            'business_name' => $businessName,
             'year' => (string) $annualPeriod->year,
             'payment_deadline' => $paymentDeadline,
         ];
 
         /*
-         * Remaining days apply only to payment reminders.
+         * Payment reminder:
+         *
+         * Count unpaid licenses belonging to this trader
+         * in this exact annual registration.
+         *
+         * One trader can have multiple unpaid licenses,
+         * but still receives only one SMS.
          */
         if (
             $campaign->campaign_type === SmsCampaign::TYPE_PAYMENT_REMINDER
         ) {
-            $placeholders['remaining_days'] = (string) $remainingDays;
+            $unrenewedLicenseCount = $annualTrader->licenses()
+                ->where(
+                    'payment_status',
+                    AnnualTraderLicense::PAYMENT_UNPAID
+                )
+                ->count();
+
+            if ($unrenewedLicenseCount < 1) {
+                throw new RuntimeException(
+                    "No unrenewed licenses found for annual trader ID: {$annualTrader->id}."
+                );
+            }
+
+            $remainingDays = $this->calculateRemainingDays(
+                $paymentDeadlineDate
+            );
+
+            $placeholders['remaining_days'] =
+                (string) $remainingDays;
+
+            $placeholders['unrenewed_license_count'] =
+                (string) $unrenewedLicenseCount;
+        }
+
+        /*
+         * Penalty notices require an official license-specific
+         * penalty assessment source. Do not use an arbitrary
+         * business name when a trader owns multiple licenses.
+         */
+        if (
+            $campaign->campaign_type === SmsCampaign::TYPE_PENALTY_NOTICE
+        ) {
+            throw new RuntimeException(
+                'Penalty notice message generation is disabled until license-specific penalty assessment is implemented.'
+            );
         }
 
         return $this->messageBuilder->build(

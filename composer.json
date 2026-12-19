@@ -13,6 +13,7 @@
         "laravel/tinker": "^2.10.1",
         "maatwebsite/excel": "^4.0",
         "openspout/openspout": "^5.3",
+        "predis/predis": "^3.8",
         "spatie/laravel-permission": "^8.6"
     },
     "require-dev": {

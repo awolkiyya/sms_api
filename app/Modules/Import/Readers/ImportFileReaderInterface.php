@@ -7,23 +7,24 @@ use Generator;
 interface ImportFileReaderInterface
 {
     /**
-     * Read rows from an import file.
+     * Return normalized headers from the first worksheet/header row.
      *
-     * Each yielded row contains:
-     * - row_number: Original spreadsheet row number.
-     * - data: Associative array using normalized column headers.
+     * Header normalization handles casing, whitespace and punctuation.
+     * Business-specific aliases are handled by ImportValidationService.
      *
-     * Example:
+     * @return array<int, string>
+     */
+    public function readHeaders(string $filePath): array;
+
+    /**
+     * Stream rows from the import file.
      *
-     * [
-     *     'row_number' => 2,
-     *     'data' => [
-     *         'tin' => '0012345678',
-     *         'business_name' => 'Example Business',
-     *         'owner_name' => 'Abebe Kebede',
-     *         'phone_number' => '0912345678',
-     *     ],
-     * ]
+     * Each yielded record contains:
+     * - row_number: Original physical row number.
+     * - data: Associative array keyed by normalized headers.
+     *
+     * Values are returned as strings where possible to avoid
+     * unintended type conversion of identifiers.
      *
      * @return Generator<int, array{
      *     row_number: int,
@@ -33,7 +34,7 @@ interface ImportFileReaderInterface
     public function read(string $filePath): Generator;
 
     /**
-     * Check whether the reader supports the supplied file.
+     * Determine whether this reader supports the supplied file.
      */
     public function supports(string $filePath): bool;
 }

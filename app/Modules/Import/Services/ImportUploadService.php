@@ -9,6 +9,7 @@ use App\Models\ImportUploadChunk;
 use App\Models\User;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
@@ -27,6 +28,17 @@ class ImportUploadService
 
     private const UPLOAD_EXPIRY_HOURS = 24;
 
+    private const ALLOWED_IMPORT_TYPES = [
+        'MASTER',
+        'PAID',
+        'UNPAID',
+    ];
+
+    private const ALLOWED_IMPORT_MODES = [
+        'FULL',
+        'INCREMENTAL',
+    ];
+
     /*
     |--------------------------------------------------------------------------
     | Create Upload
@@ -35,22 +47,65 @@ class ImportUploadService
 
     public function create(array $data, User $user): ImportUpload
     {
+        if (!in_array(
+            $data['import_type'] ?? null,
+            self::ALLOWED_IMPORT_TYPES,
+            true
+        )) {
+            throw ValidationException::withMessages([
+                'import_type' => [
+                    'The import type must be MASTER, PAID, or UNPAID.',
+                ],
+            ]);
+        }
+
+        if (!in_array(
+            $data['import_mode'] ?? null,
+            self::ALLOWED_IMPORT_MODES,
+            true
+        )) {
+            throw ValidationException::withMessages([
+                'import_mode' => [
+                    'The import mode must be FULL or INCREMENTAL.',
+                ],
+            ]);
+        }
+
         $annualPeriod = AnnualPeriod::query()
-            ->whereKey($data['annual_period_id'])
+            ->whereKey($data['annual_period_id'] ?? null)
             ->where('status', 'ACTIVE')
             ->first();
 
         if (!$annualPeriod) {
             throw ValidationException::withMessages([
                 'annual_period_id' => [
-                    'The selected annual period is not active.',
+                    'The selected annual period does not exist or is not active.',
                 ],
             ]);
         }
 
-        $fileSize = (int) $data['file_size'];
+        $originalName = trim(
+            basename((string) ($data['original_name'] ?? ''))
+        );
 
-        if ($fileSize < 1 || $fileSize > self::MAX_FILE_SIZE) {
+        if ($originalName === '') {
+            throw ValidationException::withMessages([
+                'original_name' => [
+                    'A valid original filename is required.',
+                ],
+            ]);
+        }
+
+        $fileSize = filter_var(
+            $data['file_size'] ?? null,
+            FILTER_VALIDATE_INT
+        );
+
+        if (
+            $fileSize === false ||
+            $fileSize < 1 ||
+            $fileSize > self::MAX_FILE_SIZE
+        ) {
             throw ValidationException::withMessages([
                 'file_size' => [
                     'The file size must be greater than zero and must not exceed 1 GB.',
@@ -58,11 +113,16 @@ class ImportUploadService
             ]);
         }
 
-        $chunkSize = (int) (
-            $data['chunk_size'] ?? self::DEFAULT_CHUNK_SIZE
+        $chunkSize = filter_var(
+            $data['chunk_size'] ?? self::DEFAULT_CHUNK_SIZE,
+            FILTER_VALIDATE_INT
         );
 
-        if ($chunkSize < 1 || $chunkSize > self::MAX_CHUNK_SIZE) {
+        if (
+            $chunkSize === false ||
+            $chunkSize < 1 ||
+            $chunkSize > self::MAX_CHUNK_SIZE
+        ) {
             throw ValidationException::withMessages([
                 'chunk_size' => [
                     'The chunk size must be greater than zero and must not exceed 10 MB.',
@@ -70,9 +130,6 @@ class ImportUploadService
             ]);
         }
 
-        /*
-         * Validate optional whole-file SHA-256 checksum.
-         */
         $checksum = $data['checksum'] ?? null;
 
         if ($checksum !== null) {
@@ -89,23 +146,21 @@ class ImportUploadService
 
         $totalChunks = (int) ceil($fileSize / $chunkSize);
 
+        if ($totalChunks < 1) {
+            throw new RuntimeException(
+                'Unable to calculate the expected upload chunks.'
+            );
+        }
+
         $upload = ImportUpload::query()->create([
-            'original_name' => basename($data['original_name']),
-
+            'original_name' => $originalName,
             'disk' => self::DISK,
-
             'file_path' => null,
-
             'mime_type' => $data['mime_type'] ?? null,
-
             'file_size' => $fileSize,
-
             'checksum' => $checksum,
-
             'chunk_size' => $chunkSize,
-
             'total_chunks' => $totalChunks,
-
             'status' => 'UPLOADING',
 
             'metadata' => [
@@ -209,7 +264,7 @@ class ImportUploadService
                 $disk,
                 $file,
                 &$storedPath
-            ) {
+            ): ImportUpload {
                 $lockedUpload = ImportUpload::query()
                     ->whereKey($uploadId)
                     ->lockForUpdate()
@@ -222,9 +277,6 @@ class ImportUploadService
                     ->where('chunk_index', $chunkIndex)
                     ->first();
 
-                /*
-                 * Identical retries are safe and idempotent.
-                 */
                 if ($existingChunk) {
                     $sameSize = (int) $existingChunk->file_size
                         === $expectedSize;
@@ -249,9 +301,6 @@ class ImportUploadService
                     ]);
                 }
 
-                /*
-                 * Store the chunk on private local storage.
-                 */
                 $storedPath = $file->storeAs(
                     $directory,
                     $fileName,
@@ -264,20 +313,12 @@ class ImportUploadService
                     );
                 }
 
-                /*
-                 * Record the chunk and its server-calculated checksum.
-                 */
                 ImportUploadChunk::query()->create([
                     'upload_id' => $lockedUpload->id,
-
                     'chunk_index' => $chunkIndex,
-
                     'file_path' => $storedPath,
-
                     'file_size' => $expectedSize,
-
                     'checksum' => $checksum,
-
                     'uploaded_at' => now(),
                 ]);
 
@@ -285,11 +326,8 @@ class ImportUploadService
                     'chunks',
                     'importBatch',
                 ]);
-            });
+            }, 3);
         } catch (Throwable $exception) {
-            /*
-             * Delete files that were not successfully registered.
-             */
             if ($storedPath) {
                 $chunkExists = ImportUploadChunk::query()
                     ->where('file_path', $storedPath)
@@ -315,9 +353,6 @@ class ImportUploadService
         User $user,
         ?string $providedChecksum = null
     ): ImportUpload {
-        /*
-         * Validate the optional checksum supplied at completion.
-         */
         if ($providedChecksum !== null) {
             $providedChecksum = strtolower(
                 trim($providedChecksum)
@@ -336,7 +371,7 @@ class ImportUploadService
             $uploadId,
             $user,
             $providedChecksum
-        ) {
+        ): ImportUpload {
             $lockedUpload = ImportUpload::query()
                 ->whereKey($uploadId)
                 ->where('uploaded_by', $user->id)
@@ -349,9 +384,6 @@ class ImportUploadService
                 );
             }
 
-            /*
-             * Completion is idempotent.
-             */
             if ($lockedUpload->status === 'COMPLETED') {
                 return $lockedUpload;
             }
@@ -373,9 +405,6 @@ class ImportUploadService
                     ->orderBy('chunk_index')
                     ->get();
 
-                /*
-                 * Verify the number of uploaded chunks.
-                 */
                 if (
                     $chunks->count() !==
                     (int) $lockedUpload->total_chunks
@@ -387,9 +416,6 @@ class ImportUploadService
                     ]);
                 }
 
-                /*
-                 * Verify total uploaded size.
-                 */
                 $expectedTotalSize = (int) $lockedUpload->file_size;
 
                 $actualTotalSize = (int) $chunks->sum('file_size');
@@ -402,9 +428,6 @@ class ImportUploadService
                     ]);
                 }
 
-                /*
-                 * Verify every expected zero-based chunk index.
-                 */
                 foreach ($chunks as $position => $chunk) {
                     if ((int) $chunk->chunk_index !== $position) {
                         throw ValidationException::withMessages([
@@ -415,9 +438,6 @@ class ImportUploadService
                     }
                 }
 
-                /*
-                 * Resolve the expected whole-file checksum.
-                 */
                 $storedChecksum = $lockedUpload->checksum
                     ? strtolower($lockedUpload->checksum)
                     : null;
@@ -442,14 +462,32 @@ class ImportUploadService
 
                 $lockedUpload->update([
                     'checksum' => $expectedChecksum,
-
                     'status' => 'ASSEMBLING',
                 ]);
 
-                return $lockedUpload->fresh();
-            }
+                $lockedUpload->refresh();
+            } elseif ($lockedUpload->status === 'ASSEMBLING') {
+                if ($providedChecksum !== null) {
+                    if ($lockedUpload->checksum === null) {
+                        throw ValidationException::withMessages([
+                            'checksum' => [
+                                'A checksum cannot be added after file assembly has started.',
+                            ],
+                        ]);
+                    }
 
-            if ($lockedUpload->status !== 'ASSEMBLING') {
+                    if (!hash_equals(
+                        strtolower($lockedUpload->checksum),
+                        $providedChecksum
+                    )) {
+                        throw ValidationException::withMessages([
+                            'checksum' => [
+                                'The supplied checksum does not match the initialized upload checksum.',
+                            ],
+                        ]);
+                    }
+                }
+            } else {
                 throw ValidationException::withMessages([
                     'upload' => [
                         'This upload cannot be completed.',
@@ -457,35 +495,146 @@ class ImportUploadService
                 ]);
             }
 
+            AssembleImportUploadJob::dispatch($lockedUpload->id)
+                ->onQueue('imports')
+                ->afterCommit();
+
+            return $lockedUpload;
+        }, 3);
+
+        return $upload->fresh()->load([
+            'chunks',
+            'importBatch',
+        ]);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cancel Upload
+    |--------------------------------------------------------------------------
+    */
+
+    public function cancel(
+        string $uploadId,
+        User $user
+    ): ImportUpload {
+        /*
+         * Lock the upload and remove its chunk records atomically.
+         *
+         * This serializes cancellation against uploadChunk() and
+         * complete(), which also lock the same upload row.
+         */
+        $result = DB::transaction(function () use (
+            $uploadId,
+            $user
+        ): array {
+            $upload = ImportUpload::query()
+                ->whereKey($uploadId)
+                ->where('uploaded_by', $user->id)
+                ->lockForUpdate()
+                ->first();
+
+            if (!$upload) {
+                throw new NotFoundHttpException(
+                    'Import upload not found.'
+                );
+            }
+
             /*
-             * A retry must not replace the checksum of an
-             * upload that is already being assembled.
+             * Cancellation is idempotent.
              */
-            if (
-                $providedChecksum !== null &&
-                $lockedUpload->checksum !== null &&
-                !hash_equals(
-                    strtolower($lockedUpload->checksum),
-                    $providedChecksum
-                )
-            ) {
+            if ($upload->status === 'CANCELLED') {
+                return [
+                    'upload' => $upload,
+                    'chunk_paths' => [],
+                ];
+            }
+
+            /*
+             * Never cancel an upload after assembly has started.
+             */
+            if ($upload->status !== 'UPLOADING') {
                 throw ValidationException::withMessages([
-                    'checksum' => [
-                        'The supplied checksum does not match the initialized upload checksum.',
+                    'upload' => [
+                        'This upload can no longer be cancelled because it is no longer accepting chunks.',
                     ],
                 ]);
             }
 
-            return $lockedUpload;
-        });
+            /*
+             * Collect file paths before deleting chunk records.
+             */
+            $chunkPaths = ImportUploadChunk::query()
+                ->where('upload_id', $upload->id)
+                ->pluck('file_path')
+                ->filter()
+                ->values()
+                ->all();
+
+            /*
+             * Delete chunk records inside the same transaction.
+             */
+            ImportUploadChunk::query()
+                ->where('upload_id', $upload->id)
+                ->delete();
+
+            /*
+             * Mark upload as cancelled.
+             */
+            $upload->update([
+                'status' => 'CANCELLED',
+            ]);
+
+            return [
+                'upload' => $upload->fresh(),
+                'chunk_paths' => $chunkPaths,
+            ];
+        }, 3);
 
         /*
-         * Dispatch assembly for new and retryable uploads.
+         * Physical storage cleanup happens only after the database
+         * transaction commits successfully.
          */
-        if ($upload->status === 'ASSEMBLING') {
-            AssembleImportUploadJob::dispatch($upload->id)
-                ->onQueue('imports')
-                ->afterCommit();
+        $upload = $result['upload'];
+
+        try {
+            $diskName = $upload->disk ?: self::DISK;
+
+            $disk = Storage::disk($diskName);
+
+            $paths = array_values(array_filter(array_merge(
+                $result['chunk_paths'],
+                [$upload->file_path]
+            )));
+
+            if ($paths !== []) {
+                $disk->delete($paths);
+            }
+
+            /*
+             * Each upload has its own isolated directory.
+             */
+            $directory = "imports/{$upload->id}";
+
+            if ($disk->directoryExists($directory)) {
+                $disk->deleteDirectory($directory);
+            }
+        } catch (Throwable $exception) {
+            /*
+             * Cancellation has already committed.
+             *
+             * Do not report cancellation as failed merely because
+             * physical cleanup encountered a storage error.
+             * The orphaned directory can be cleaned by maintenance.
+             */
+            Log::warning(
+                'Import upload storage cleanup failed after cancellation.',
+                [
+                    'upload_id' => $upload->id,
+                    'disk' => $upload->disk,
+                    'exception' => $exception->getMessage(),
+                ]
+            );
         }
 
         return $upload->fresh()->load([

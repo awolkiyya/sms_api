@@ -54,30 +54,31 @@ class AnnualPeriod extends Model
     }
 
     /**
-     * Traders whose registration is currently active.
-     */
-    public function activeAnnualTraders(): HasMany
-    {
-        return $this->annualTraders()
-            ->where('registration_status', 'ACTIVE');
-    }
-
-    /**
-     * Active traders who have paid for this annual period.
+     * Annual traders with at least one paid license.
      */
     public function paidAnnualTraders(): HasMany
     {
-        return $this->activeAnnualTraders()
-            ->where('payment_status', 'PAID');
+        return $this->annualTraders()
+            ->whereHas('licenses', function ($query) {
+                $query->where(
+                    'payment_status',
+                    'PAID'
+                );
+            });
     }
 
     /**
-     * Active traders who have not paid for this annual period.
+     * Annual traders with at least one unpaid license.
      */
     public function unpaidAnnualTraders(): HasMany
     {
-        return $this->activeAnnualTraders()
-            ->where('payment_status', 'UNPAID');
+        return $this->annualTraders()
+            ->whereHas('licenses', function ($query) {
+                $query->where(
+                    'payment_status',
+                    'UNPAID'
+                );
+            });
     }
 
     /*
@@ -86,9 +87,6 @@ class AnnualPeriod extends Model
     |--------------------------------------------------------------------------
     */
 
-    /**
-     * All Trade Office import batches associated with this annual period.
-     */
     public function importBatches(): HasMany
     {
         return $this->hasMany(
@@ -103,9 +101,6 @@ class AnnualPeriod extends Model
     |--------------------------------------------------------------------------
     */
 
-    /**
-     * All SMS campaigns associated with this annual period.
-     */
     public function smsCampaigns(): HasMany
     {
         return $this->hasMany(

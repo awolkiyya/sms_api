@@ -27,7 +27,6 @@ class AnnualPeriodResource extends JsonResource
 
             'statistics' => [
                 'total_traders' => $this->whenCounted('annualTraders'),
-                'active_traders' => $this->whenCounted('activeAnnualTraders'),
                 'paid_traders' => $this->whenCounted('paidAnnualTraders'),
                 'unpaid_traders' => $this->whenCounted('unpaidAnnualTraders'),
             ],

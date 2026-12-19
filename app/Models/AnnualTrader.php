@@ -11,14 +11,6 @@ class AnnualTrader extends Model
 {
     use HasUuids;
 
-    public const REGISTRATION_ACTIVE = 'ACTIVE';
-
-    public const REGISTRATION_REMOVED = 'REMOVED';
-
-    public const PAYMENT_UNPAID = 'UNPAID';
-
-    public const PAYMENT_PAID = 'PAID';
-
     protected $table = 'annual_traders';
 
     protected $primaryKey = 'id';
@@ -30,24 +22,8 @@ class AnnualTrader extends Model
     protected $fillable = [
         'annual_period_id',
         'trader_id',
-        'registration_status',
-        'payment_status',
-        'last_payment_import_id',
-        'joined_at',
-        'removed_at',
     ];
 
-    protected function casts(): array
-    {
-        return [
-            'joined_at' => 'datetime',
-            'removed_at' => 'datetime',
-        ];
-    }
-
-    /**
-     * Annual period associated with this registration.
-     */
     public function annualPeriod(): BelongsTo
     {
         return $this->belongsTo(
@@ -56,9 +32,6 @@ class AnnualTrader extends Model
         );
     }
 
-    /**
-     * Master trader associated with this annual registration.
-     */
     public function trader(): BelongsTo
     {
         return $this->belongsTo(
@@ -67,20 +40,74 @@ class AnnualTrader extends Model
         );
     }
 
-    /**
-     * Import batch that last updated the payment status.
-     */
-    public function lastPaymentImport(): BelongsTo
+    public function licenses(): HasMany
     {
-        return $this->belongsTo(
-            ImportBatch::class,
-            'last_payment_import_id'
+        return $this->hasMany(
+            AnnualTraderLicense::class,
+            'annual_trader_id'
         );
     }
 
-    /**
-     * SMS campaign recipient records for this annual registration.
-     */
+    /*
+    |--------------------------------------------------------------------------
+    | Payment Relationships
+    |--------------------------------------------------------------------------
+    */
+
+    public function paidLicenses(): HasMany
+    {
+        return $this->licenses()
+            ->where(
+                'payment_status',
+                AnnualTraderLicense::PAYMENT_PAID
+            );
+    }
+
+    public function unpaidLicenses(): HasMany
+    {
+        return $this->licenses()
+            ->where(
+                'payment_status',
+                AnnualTraderLicense::PAYMENT_UNPAID
+            );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Renewal Relationships
+    |--------------------------------------------------------------------------
+    */
+
+    public function renewedLicenses(): HasMany
+    {
+        return $this->licenses()
+            ->where(
+                'renewal_status',
+                AnnualTraderLicense::RENEWAL_RENEWED
+            );
+    }
+
+    public function notRenewedLicenses(): HasMany
+    {
+        return $this->licenses()
+            ->where(
+                'renewal_status',
+                AnnualTraderLicense::RENEWAL_NOT_RENEWED
+            );
+    }
+
+    public function unknownRenewalLicenses(): HasMany
+    {
+        return $this->licenses()
+            ->whereNull('renewal_status');
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | SMS Relationships
+    |--------------------------------------------------------------------------
+    */
+
     public function smsCampaignRecipients(): HasMany
     {
         return $this->hasMany(
@@ -89,30 +116,104 @@ class AnnualTrader extends Model
         );
     }
 
-    /**
-     * Check whether this annual registration is paid.
-     */
-    public function isPaid(): bool
+    /*
+    |--------------------------------------------------------------------------
+    | Payment Counts
+    |--------------------------------------------------------------------------
+    */
+
+    public function licenseCount(): int
     {
-        return $this->payment_status === self::PAYMENT_PAID;
+        return $this->licenses()->count();
     }
 
-    /**
-     * Check whether this annual registration is unpaid.
-     */
-    public function isUnpaid(): bool
+    public function paidLicenseCount(): int
     {
-        return $this->payment_status === self::PAYMENT_UNPAID;
+        return $this->paidLicenses()->count();
     }
 
-    /**
-     * Check whether this registration is active.
-     *
-     * This is for registration tracking only.
-     * It must not be used as an SMS recipient eligibility condition.
-     */
-    public function isRegistrationActive(): bool
+    public function unpaidLicenseCount(): int
     {
-        return $this->registration_status === self::REGISTRATION_ACTIVE;
+        return $this->unpaidLicenses()->count();
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Renewal Counts
+    |--------------------------------------------------------------------------
+    */
+
+    public function renewedLicenseCount(): int
+    {
+        return $this->renewedLicenses()->count();
+    }
+
+    public function notRenewedLicenseCount(): int
+    {
+        return $this->notRenewedLicenses()->count();
+    }
+
+    public function unknownRenewalLicenseCount(): int
+    {
+        return $this->unknownRenewalLicenses()->count();
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Payment Status Helpers
+    |--------------------------------------------------------------------------
+    */
+
+    public function areAllLicensesPaid(): bool
+    {
+        if ($this->relationLoaded('licenses')) {
+            return $this->licenses->isNotEmpty()
+                && $this->licenses->every(
+                    fn (AnnualTraderLicense $license): bool =>
+                        $license->isPaid()
+                );
+        }
+
+        return $this->licenses()->exists()
+            && !$this->licenses()
+                ->where(
+                    'payment_status',
+                    '!=',
+                    AnnualTraderLicense::PAYMENT_PAID
+                )
+                ->exists();
+    }
+
+    public function hasUnpaidLicenses(): bool
+    {
+        if ($this->relationLoaded('licenses')) {
+            return $this->licenses->contains(
+                fn (AnnualTraderLicense $license): bool =>
+                    $license->isUnpaid()
+            );
+        }
+
+        return $this->unpaidLicenses()->exists();
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Renewal Status Helpers
+    |--------------------------------------------------------------------------
+    */
+
+    public function hasRenewedLicenses(): bool
+    {
+        return $this->renewedLicenses()->exists();
+    }
+
+    public function hasNotRenewedLicenses(): bool
+    {
+        return $this->notRenewedLicenses()->exists();
+    }
+
+    public function hasUnknownRenewalLicenses(): bool
+    {
+        return $this->unknownRenewalLicenses()->exists();
     }
 }

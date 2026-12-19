@@ -22,6 +22,12 @@ class ImportUploadResource extends JsonResource
             $uploadedChunksCount = $this->chunks->count();
         }
 
+        $isCancelled = $this->status === 'CANCELLED';
+
+        if ($isCancelled) {
+            $uploadedChunksCount = 0;
+        }
+
         $remainingChunks = $uploadedChunksCount !== null
             ? max(0, $totalChunks - $uploadedChunksCount)
             : null;
@@ -40,7 +46,41 @@ class ImportUploadResource extends JsonResource
                 : 0;
         }
 
+        $importBatch = $this->whenLoaded('importBatch');
+
+        $importStatistics = null;
+
+        if ($this->relationLoaded('importBatch') && $this->importBatch) {
+            $batch = $this->importBatch;
+
+            $importStatistics = [
+                'total_rows' => (int) $batch->total_rows,
+
+                'valid_rows' => (int) $batch->valid_rows,
+
+                'invalid_rows' => (int) $batch->invalid_rows,
+
+                'processed_rows' => (int) $batch->processed_rows,
+
+                'successful_rows' => (int) $batch->successful_rows,
+
+                'failed_rows' => (int) $batch->failed_rows,
+
+                'skipped_rows' => (int) $batch->skipped_rows,
+
+                'unique_valid_traders' => isset($batch->unique_valid_traders)
+                    ? (int) $batch->unique_valid_traders
+                    : null,
+            ];
+        }
+
         return [
+            /*
+            |--------------------------------------------------------------------------
+            | Upload Information
+            |--------------------------------------------------------------------------
+            */
+
             'id' => $this->id,
 
             'import_batch_id' => $this->whenLoaded(
@@ -63,6 +103,12 @@ class ImportUploadResource extends JsonResource
 
             'checksum' => $this->checksum,
 
+            /*
+            |--------------------------------------------------------------------------
+            | Chunk Upload Progress
+            |--------------------------------------------------------------------------
+            */
+
             'chunk_size' => (int) $this->chunk_size,
 
             'total_chunks' => $totalChunks,
@@ -73,6 +119,12 @@ class ImportUploadResource extends JsonResource
 
             'upload_progress' => $progress,
 
+            /*
+            |--------------------------------------------------------------------------
+            | Upload and Import Status
+            |--------------------------------------------------------------------------
+            */
+
             'status' => $this->status,
 
             'import_batch_status' => $this->whenLoaded(
@@ -80,9 +132,29 @@ class ImportUploadResource extends JsonResource
                 fn () => $this->importBatch?->status
             ),
 
+            /*
+            |--------------------------------------------------------------------------
+            | Import Statistics
+            |--------------------------------------------------------------------------
+            */
+
+            'import_statistics' => $importStatistics,
+
+            /*
+            |--------------------------------------------------------------------------
+            | Errors and Metadata
+            |--------------------------------------------------------------------------
+            */
+
             'error_message' => $this->error_message,
 
             'metadata' => $this->metadata,
+
+            /*
+            |--------------------------------------------------------------------------
+            | Timestamps and Ownership
+            |--------------------------------------------------------------------------
+            */
 
             'expires_at' => $this->expires_at?->toISOString(),
 

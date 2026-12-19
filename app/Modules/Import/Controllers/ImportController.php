@@ -16,20 +16,50 @@ use Illuminate\Http\Request;
 class ImportController extends Controller
 {
     /**
+     * Add the number of unique valid traders to the import batch query.
+     *
+     * A trader is identified by a normalized TIN.
+     * Duplicate TINs are counted only once.
+     */
+    private function addUniqueValidTraders(Builder $query): Builder
+    {
+        return $query->addSelect([
+            'unique_valid_traders' => ImportRow::query()
+                ->selectRaw(
+                    'COUNT(DISTINCT UPPER(BTRIM(tin)))'
+                )
+                ->whereColumn(
+                    'import_rows.import_batch_id',
+                    'import_batches.id'
+                )
+                ->where('validation_status', 'VALID')
+                ->whereNotNull('tin')
+                ->whereRaw("BTRIM(tin) <> ''"),
+        ]);
+    }
+
+    /**
      * List import batches.
      */
     public function index(IndexImportRequest $request): JsonResponse
     {
         $filters = $request->validated();
 
-        $query = ImportBatch::query()
-            ->with([
-                'annualPeriod',
-                'upload' => function ($query) {
-                    $query->withCount('chunks');
-                },
-                'importedBy',
-            ]);
+        $query = $this->addUniqueValidTraders(
+            ImportBatch::query()
+        )->with([
+            'annualPeriod',
+            'upload' => function ($query) {
+                $query->withCount('chunks');
+            },
+            'importedBy',
+        ]);
+
+        /*
+        |--------------------------------------------------------------------------
+        | Search
+        |--------------------------------------------------------------------------
+        */
 
         if (!empty($filters['search'])) {
             $search = trim($filters['search']);
@@ -49,6 +79,12 @@ class ImportController extends Controller
                     );
             });
         }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Filters
+        |--------------------------------------------------------------------------
+        */
 
         if (!empty($filters['annual_period_id'])) {
             $query->where(
@@ -94,6 +130,12 @@ class ImportController extends Controller
             );
         }
 
+        /*
+        |--------------------------------------------------------------------------
+        | Sorting
+        |--------------------------------------------------------------------------
+        */
+
         $allowedSortColumns = [
             'created_at',
             'updated_at',
@@ -104,6 +146,7 @@ class ImportController extends Controller
         ];
 
         $sortBy = $filters['sort_by'] ?? 'created_at';
+
         $sortDirection = $filters['sort_direction'] ?? 'desc';
 
         if (!in_array($sortBy, $allowedSortColumns, true)) {
@@ -113,6 +156,12 @@ class ImportController extends Controller
         if (!in_array($sortDirection, ['asc', 'desc'], true)) {
             $sortDirection = 'desc';
         }
+
+        /*
+        |--------------------------------------------------------------------------
+        | Pagination
+        |--------------------------------------------------------------------------
+        */
 
         $perPage = min(
             max((int) ($filters['per_page'] ?? 10), 1),
@@ -135,15 +184,15 @@ class ImportController extends Controller
      */
     public function show(string $batchId): JsonResponse
     {
-        $importBatch = ImportBatch::query()
-            ->with([
-                'annualPeriod',
-                'upload' => function ($query) {
-                    $query->withCount('chunks');
-                },
-                'importedBy',
-            ])
-            ->findOrFail($batchId);
+        $importBatch = $this->addUniqueValidTraders(
+            ImportBatch::query()
+        )->with([
+            'annualPeriod',
+            'upload' => function ($query) {
+                $query->withCount('chunks');
+            },
+            'importedBy',
+        ])->findOrFail($batchId);
 
         return ApiResponse::success(
             new ImportBatchResource($importBatch),
@@ -170,15 +219,18 @@ class ImportController extends Controller
                 'min:1',
                 'max:100',
             ],
+
             'page' => [
                 'sometimes',
                 'integer',
                 'min:1',
             ],
+
             'validation_status' => [
                 'sometimes',
                 'in:VALID,INVALID',
             ],
+
             'processing_status' => [
                 'sometimes',
                 'in:PENDING,PROCESSED,FAILED,SKIPPED',

@@ -14,25 +14,56 @@ class TraderResource extends JsonResource
 
             'tin' => $this->tin,
 
-            'business_name' => $this->business_name,
-
-            // Trader owner or manager information
             'owner_name' => $this->owner_name,
 
             'phone_number' => $this->phone_number,
 
-            // Trader location information
-            'city' => $this->city,
-
-            'subcity' => $this->subcity,
-
-            'wereda' => $this->wereda,
+            'license_count' => $this->whenCounted('licenses'),
 
             'last_imported_at' => $this->last_imported_at,
 
             'created_at' => $this->created_at,
 
             'updated_at' => $this->updated_at,
+
+            /*
+            |--------------------------------------------------------------------------
+            | Trader Licenses
+            |--------------------------------------------------------------------------
+            */
+
+            'licenses' => $this->whenLoaded(
+                'licenses',
+                function () {
+                    return $this->licenses->map(
+                        function ($license) {
+                            return [
+                                'id' => $license->id,
+
+                                'license_number' => $license->license_number,
+
+                                'business_name' => $license->business_name,
+
+                                'city' => $license->city,
+
+                                'subcity' => $license->subcity,
+
+                                'wereda' => $license->wereda,
+
+                                'created_at' => $license->created_at,
+
+                                'updated_at' => $license->updated_at,
+                            ];
+                        }
+                    )->values();
+                }
+            ),
+
+            /*
+            |--------------------------------------------------------------------------
+            | Annual Registrations
+            |--------------------------------------------------------------------------
+            */
 
             'annual_traders_count' => $this->whenCounted(
                 'annualTraders'
@@ -59,13 +90,23 @@ class TraderResource extends JsonResource
                                     ]
                                     : null,
 
-                                'registration_status' => $annualTrader->registration_status,
+                                'licenses' => $annualTrader->relationLoaded('licenses')
+                                    ? $annualTrader->licenses->map(
+                                        function ($annualLicense) {
+                                            return [
+                                                'id' => $annualLicense->id,
 
-                                'payment_status' => $annualTrader->payment_status,
+                                                'trader_license_id' => $annualLicense->trader_license_id,
 
-                                'joined_at' => $annualTrader->joined_at,
+                                                'license_number' => $annualLicense->traderLicense?->license_number,
 
-                                'removed_at' => $annualTrader->removed_at,
+                                                'business_name' => $annualLicense->traderLicense?->business_name,
+
+                                                'payment_status' => $annualLicense->payment_status,
+                                            ];
+                                        }
+                                    )->values()
+                                    : null,
                             ];
                         }
                     )->values();

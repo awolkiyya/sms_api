@@ -4,13 +4,14 @@ namespace App\Jobs;
 
 use App\Models\ImportBatch;
 use App\Modules\Import\Services\ImportValidationService;
-use App\Modules\Import\Readers\ImportFileReaderInterface;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use RuntimeException;
 use Throwable;
@@ -22,22 +23,34 @@ class ValidateImportFileJob implements ShouldQueue
     use Queueable;
     use SerializesModels;
 
+    /**
+     * Maximum number of attempts.
+     */
     public int $tries = 3;
 
+    /**
+     * Maximum execution time in seconds.
+     */
     public int $timeout = 300;
 
+    /**
+     * Fail the job when it exceeds the timeout.
+     */
     public bool $failOnTimeout = true;
 
+    /**
+     * Retry intervals in seconds.
+     */
     public array $backoff = [10, 30, 60];
 
     public function __construct(
-        public string $batchId
+        public readonly string $batchId
     ) {
         $this->onQueue('imports');
     }
 
     /**
-     * Prevent concurrent validation of the same batch.
+     * Prevent simultaneous validation of the same batch.
      */
     public function middleware(): array
     {
@@ -45,134 +58,247 @@ class ValidateImportFileJob implements ShouldQueue
             (new WithoutOverlapping(
                 "import-validation:{$this->batchId}"
             ))
-                ->dontRelease()
+                ->releaseAfter(60)
                 ->expireAfter(360),
         ];
     }
 
     /**
-     * Validate the assembled file and its headers.
+     * Validate the assembled import file and dispatch staging.
      */
     public function handle(
         ImportValidationService $validationService
     ): void {
-        $batch = ImportBatch::query()
-            ->with('upload')
+        /*
+        |--------------------------------------------------------------------------
+        | 1. Load import batch
+        |--------------------------------------------------------------------------
+        */
+
+        $batch = ImportBatch::with('upload')
             ->find($this->batchId);
 
-        if (!$batch || $batch->status !== 'VALIDATING') {
+        if (!$batch) {
+            Log::warning(
+                'Import validation skipped: batch not found.',
+                [
+                    'batch_id' => $this->batchId,
+                ]
+            );
+
             return;
         }
 
-        $upload = $batch->upload;
+        /*
+        |--------------------------------------------------------------------------
+        | 2. Check batch status
+        |--------------------------------------------------------------------------
+        */
 
-        if (!$upload || !$upload->file_path) {
+        if ($batch->status !== 'VALIDATING') {
+            return;
+        }
+
+        if (!$batch->upload) {
             throw new RuntimeException(
-                'The assembled import file is unavailable.'
+                'The import batch does not have an associated upload.'
             );
         }
 
+        /*
+        |--------------------------------------------------------------------------
+        | 3. Validate assembled file and resolve reader
+        |--------------------------------------------------------------------------
+        */
+
+        $reader = $validationService->validateFile($batch);
+
+        $upload = $batch->upload;
+
         $disk = Storage::disk($upload->disk);
 
-        if (!$disk->exists($upload->file_path)) {
+        if (!method_exists($disk, 'path')) {
             throw new RuntimeException(
-                'The assembled import file does not exist on storage.'
+                'The import reader requires a local filesystem disk.'
             );
         }
 
         $filePath = $disk->path($upload->file_path);
 
-        if (!is_file($filePath) || !is_readable($filePath)) {
+        if (
+            !is_file($filePath) ||
+            !is_readable($filePath)
+        ) {
             throw new RuntimeException(
                 'The assembled import file cannot be read.'
             );
         }
 
         /*
-         * Validate the file format and obtain its reader.
-         */
-        $reader = $validationService->validateFile($batch);
+        |--------------------------------------------------------------------------
+        | 4. Read headers independently
+        |--------------------------------------------------------------------------
+        |
+        | This works even when the uploaded file contains only headers
+        | and no data rows.
+        |
+        */
+
+        $sourceHeaders = $reader->readHeaders($filePath);
+
+        if (empty($sourceHeaders)) {
+            throw new RuntimeException(
+                'The import file does not contain column headers.'
+            );
+        }
 
         /*
-         * Read normalized column names and validate
-         * the required headers for this import type.
-         */
-        $headers = $this->readHeaders(
-            $reader,
-            $filePath
-        );
+        |--------------------------------------------------------------------------
+        | 5. Normalize header aliases
+        |--------------------------------------------------------------------------
+        */
+
+        $canonicalHeaders = [];
+
+        foreach ($sourceHeaders as $header) {
+            $canonical = $validationService->normalizeHeaderName(
+                (string) $header
+            );
+
+            if ($canonical === '') {
+                continue;
+            }
+
+            $canonicalHeaders[] = $canonical;
+        }
+
+        if (empty($canonicalHeaders)) {
+            throw new RuntimeException(
+                'The import file does not contain usable column headers.'
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | 6. Reject duplicate canonical headers
+        |--------------------------------------------------------------------------
+        |
+        | Example:
+        | TIN and Tax ID both normalize to tin.
+        |
+        */
+
+        if (
+            count($canonicalHeaders) !==
+            count(array_unique($canonicalHeaders))
+        ) {
+            throw new RuntimeException(
+                'The import file contains duplicate columns after '
+                . 'header normalization. Remove duplicate columns '
+                . 'before importing.'
+            );
+        }
+
+        /*
+        |--------------------------------------------------------------------------
+        | 7. Validate required headers
+        |--------------------------------------------------------------------------
+        */
 
         $validationService->validateHeaders(
             $batch,
-            $headers
+            $canonicalHeaders
         );
 
         /*
-         * Header validation succeeded.
-         * Row staging starts automatically.
-         */
-        StageImportRowsJob::dispatch($batch->id)
-            ->onQueue('imports')
-            ->afterCommit();
-    }
+        |--------------------------------------------------------------------------
+        | 8. Dispatch staging safely
+        |--------------------------------------------------------------------------
+        |
+        | Recheck the batch status inside a database transaction.
+        | The staging job is dispatched only when the batch is still
+        | in VALIDATING state.
+        |
+        */
 
-    /**
-     * Read the first data row to obtain normalized headers.
-     */
-    private function readHeaders(
-        ImportFileReaderInterface $reader,
-        string $filePath
-    ): array {
-        foreach ($reader->read($filePath) as $row) {
-            if (
-                !is_array($row)
-                || !isset($row['data'])
-                || !is_array($row['data'])
-            ) {
-                throw new RuntimeException(
-                    'The import reader returned an invalid row structure.'
-                );
+        $stagingDispatched = DB::transaction(
+            function () use ($batch): bool {
+                $lockedBatch = ImportBatch::query()
+                    ->lockForUpdate()
+                    ->find($batch->id);
+
+                if (
+                    !$lockedBatch ||
+                    $lockedBatch->status !== 'VALIDATING'
+                ) {
+                    return false;
+                }
+
+                StageImportRowsJob::dispatch(
+                    $lockedBatch->id
+                )
+                    ->onQueue('imports')
+                    ->afterCommit();
+
+                return true;
             }
+        );
 
-            return array_keys($row['data']);
-        }
+        /*
+        |--------------------------------------------------------------------------
+        | 9. Log result
+        |--------------------------------------------------------------------------
+        */
 
-        throw new RuntimeException(
-            'The import file does not contain any data rows.'
+        Log::info(
+            'Import file validation completed.',
+            [
+                'batch_id' => $batch->id,
+                'import_type' => $batch->import_type,
+                'header_count' => count($canonicalHeaders),
+                'staging_dispatched' => $stagingDispatched,
+            ]
         );
     }
 
     /**
      * Mark the batch as failed after all retry attempts are exhausted.
      */
-    private function markFailed(
-        string $batchId,
-        Throwable $exception
-    ): void {
-        ImportBatch::query()
-            ->whereKey($batchId)
-            ->where('status', 'VALIDATING')
-            ->update([
-                'status' => 'FAILED',
-                'error_message' => mb_substr(
-                    $exception->getMessage(),
-                    0,
-                    5000
-                ),
-                'failed_at' => now(),
-            ]);
-    }
-
-    /**
-     * Handle a permanently failed job.
-     */
     public function failed(?Throwable $exception): void
     {
-        $this->markFailed(
-            $this->batchId,
-            $exception ?? new RuntimeException(
-                'Import file validation failed.'
-            )
+        try {
+            DB::transaction(function (): void {
+                $batch = ImportBatch::query()
+                    ->lockForUpdate()
+                    ->find($this->batchId);
+
+                if (
+                    !$batch ||
+                    $batch->status !== 'VALIDATING'
+                ) {
+                    return;
+                }
+
+                $batch->update([
+                    'status' => 'FAILED',
+                ]);
+            });
+        } catch (Throwable $failureException) {
+            Log::critical(
+                'Unable to mark import batch as failed after validation failure.',
+                [
+                    'batch_id' => $this->batchId,
+                    'exception' => $failureException->getMessage(),
+                ]
+            );
+        }
+
+        Log::error(
+            'Import file validation job failed.',
+            [
+                'batch_id' => $this->batchId,
+                'exception' => $exception?->getMessage(),
+            ]
         );
     }
 }

@@ -12,14 +12,13 @@ use Illuminate\Validation\ValidationException;
 class AnnualPeriodService
 {
     /**
-     * List annual periods with filters and pagination.
+     * List annual periods with trader statistics.
      */
     public function paginate(array $filters = []): LengthAwarePaginator
     {
         $query = AnnualPeriod::query()
             ->withCount([
                 'annualTraders',
-                'activeAnnualTraders',
                 'paidAnnualTraders',
                 'unpaidAnnualTraders',
             ]);
@@ -124,7 +123,6 @@ class AnnualPeriodService
         return AnnualPeriod::query()
             ->withCount([
                 'annualTraders',
-                'activeAnnualTraders',
                 'paidAnnualTraders',
                 'unpaidAnnualTraders',
             ])

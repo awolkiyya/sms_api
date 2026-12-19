@@ -19,11 +19,13 @@ class AssembleImportUploadJob implements ShouldQueue
     use Queueable;
     use SerializesModels;
 
-    public int $tries = 1;
+    public int $tries = 3;
 
     public int $timeout = 3600;
 
     public bool $failOnTimeout = true;
+
+    public array $backoff = [60, 180, 300];
 
     public function __construct(
         public string $uploadId
@@ -41,7 +43,7 @@ class AssembleImportUploadJob implements ShouldQueue
                 "import-assembly:{$this->uploadId}"
             ))
                 ->dontRelease()
-                ->expireAfter(3700),
+                ->expireAfter(3900),
         ];
     }
 
@@ -58,12 +60,6 @@ class AssembleImportUploadJob implements ShouldQueue
             return;
         }
 
-        /*
-         * COMPLETED is also accepted because assembly may have
-         * completed successfully while validation dispatch failed.
-         *
-         * ImportAssemblyService handles the recovery safely.
-         */
         if (!in_array(
             $upload->status,
             ['ASSEMBLING', 'COMPLETED'],
@@ -76,7 +72,7 @@ class AssembleImportUploadJob implements ShouldQueue
     }
 
     /**
-     * Handle a permanently failed job.
+     * Handle permanently failed assembly.
      */
     public function failed(?Throwable $exception): void
     {
@@ -85,9 +81,13 @@ class AssembleImportUploadJob implements ShouldQueue
             ->where('status', 'ASSEMBLING')
             ->update([
                 'status' => 'FAILED',
-                'error_message' => $exception
-                    ? mb_substr($exception->getMessage(), 0, 5000)
-                    : 'Import file assembly failed.',
+
+                'error_message' => mb_substr(
+                    $exception?->getMessage()
+                        ?? 'Import file assembly failed.',
+                    0,
+                    5000
+                ),
             ]);
     }
 }

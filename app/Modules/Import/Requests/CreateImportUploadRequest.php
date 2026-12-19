@@ -27,6 +27,7 @@ class CreateImportUploadRequest extends FormRequest
                 Rule::in([
                     'MASTER',
                     'PAID',
+                    'UNPAID',
                 ]),
             ],
 
@@ -80,7 +81,7 @@ class CreateImportUploadRequest extends FormRequest
                 'The selected annual period does not exist or is not active.',
 
             'import_type.in' =>
-                'The import type must be MASTER or PAID.',
+                'The import type must be MASTER, PAID, or UNPAID.',
 
             'import_mode.in' =>
                 'The import mode must be FULL or INCREMENTAL.',

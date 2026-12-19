@@ -35,9 +35,6 @@ class ProcessImportChunkJob implements ShouldQueue
 
     /**
      * Prevent concurrent processing of the same import batch.
-     *
-     * Duplicate jobs are discarded because the active job
-     * is responsible for scheduling the next processing chunk.
      */
     public function middleware(): array
     {
@@ -45,13 +42,13 @@ class ProcessImportChunkJob implements ShouldQueue
             (new WithoutOverlapping(
                 "import-processing:{$this->batchId}"
             ))
-                ->dontRelease()
+                ->releaseAfter(10)
                 ->expireAfter(960),
         ];
     }
 
     /**
-     * Process the next chunk of staged rows.
+     * Process the next chunk of staged import rows.
      */
     public function handle(
         ImportProcessingService $processingService
@@ -67,17 +64,24 @@ class ProcessImportChunkJob implements ShouldQueue
          * true  = more valid pending rows remain.
          * false = no valid pending rows remain.
          *
-         * The service must commit its transaction before returning.
+         * The processing service commits its transaction
+         * before returning.
          */
         $hasMore = $processingService->processNextChunk($batch);
 
+        /*
+         * Recheck the batch status because processing may
+         * have changed it.
+         */
+        $currentStatus = ImportBatch::query()
+            ->whereKey($this->batchId)
+            ->value('status');
+
+        if ($currentStatus !== 'PROCESSING') {
+            return;
+        }
+
         if ($hasMore) {
-            /*
-             * Schedule the next chunk.
-             *
-             * The current job releases its overlap lock when
-             * handle() finishes, before the delayed job runs.
-             */
             self::dispatch($this->batchId)
                 ->onQueue('imports')
                 ->delay(now()->addSecond())
@@ -87,8 +91,9 @@ class ProcessImportChunkJob implements ShouldQueue
         }
 
         /*
-         * All processing chunks are complete.
-         * Dispatch finalization.
+         * No more valid pending rows.
+         * FinalizeImportJob handles validation checks,
+         * unpaid reconciliation, and batch completion.
          */
         FinalizeImportJob::dispatch($this->batchId)
             ->onQueue('imports')
