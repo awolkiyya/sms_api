@@ -42,9 +42,6 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
         $this->onQueue('sms-campaigns');
     }
 
-    /**
-     * Execute the SMS recipient job.
-     */
     public function handle(
         SmsGatewayInterface $smsGateway,
         SmsCampaignRecipientMessageService $messageService
@@ -60,44 +57,69 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
         }
 
         try {
-            // Build the personalized multilingual message.
+            /*
+             * Validate the phone snapshot before attempting delivery.
+             * Never retrieve phone numbers from trader relationships here.
+             */
+            $phoneNumber = $this->validatedPhoneNumber(
+                $recipient->phone_number_snapshot
+            );
+
+            /*
+             * Build the message exclusively from recipient snapshots.
+             */
             $message = $messageService->build($recipient);
 
-            // From this point onward, the gateway may accept the SMS.
+            /*
+             * From this point onward, the gateway may accept the SMS.
+             */
             $this->sendAttempted = true;
 
             $response = $smsGateway->send(
-                $recipient->phone_number_snapshot,
+                $phoneNumber,
                 $message
             );
 
-            // An invalid response means the delivery outcome is unknown.
+            /*
+             * An invalid response means the delivery outcome is unknown.
+             */
             if (!is_array($response)) {
-                $this->markFailed([
-                    'error' => 'Invalid SMS gateway response.',
-                    'provider_response' => null,
-                ], true);
+                $this->markFailed(
+                    [
+                        'error' => 'Invalid SMS gateway response.',
+                        'provider_response' => null,
+                    ],
+                    true
+                );
 
                 return;
             }
 
-            // The gateway contract must return actual boolean values.
+            /*
+             * Only explicit boolean true confirms acceptance.
+             */
             if (($response['accepted'] ?? false) === true) {
                 $this->markSent($response);
 
                 return;
             }
 
+            /*
+             * Only explicit boolean true confirms rejection.
+             */
             if (($response['rejected'] ?? false) === true) {
                 $this->markRejected($response);
 
                 return;
             }
 
-            // An unrecognized response is ambiguous by default.
+            /*
+             * An unrecognized response is always ambiguous.
+             * Do not trust an ambiguous=false value from the gateway.
+             */
             $this->markFailed(
                 $response,
-                (bool) ($response['ambiguous'] ?? true)
+                true
             );
         } catch (Throwable $exception) {
             Log::error('SMS recipient job failed.', [
@@ -108,16 +130,23 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
             ]);
 
             /*
-             * If the gateway call was reached, the SMS may already have
-             * been accepted even if an exception occurred.
+             * Before gateway call:
+             * - Local failure.
+             * - Not automatically retryable.
              *
-             * If this database update fails, allow the exception to
-             * propagate so Laravel does not incorrectly mark the job DONE.
+             * After gateway call:
+             * - Provider may have accepted the SMS.
+             * - Outcome is ambiguous.
+             * - Must not be blindly retried.
              */
-            $this->markFailed([
-                'error' => $exception->getMessage(),
-                'provider_response' => null,
-            ], $this->sendAttempted);
+            $this->markFailed(
+                [
+                    'error' => $exception->getMessage(),
+                    'provider_response' => null,
+                ],
+                $this->sendAttempted,
+                $this->sendAttempted
+            );
         }
     }
 
@@ -150,7 +179,6 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
                 return null;
             }
 
-            // Defense in depth against premature execution.
             if (
                 $campaign->scheduled_at !== null
                 && $campaign->scheduled_at->isFuture()
@@ -164,7 +192,8 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
 
             if (
                 !$recipient
-                || $recipient->delivery_status !== SmsCampaignRecipient::STATUS_PENDING
+                || $recipient->delivery_status
+                    !== SmsCampaignRecipient::STATUS_PENDING
             ) {
                 return null;
             }
@@ -185,6 +214,28 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
 
             return $recipient;
         }, 3);
+    }
+
+    /**
+     * Validate the recipient phone snapshot.
+     */
+    private function validatedPhoneNumber(mixed $phoneNumber): string
+    {
+        if (!is_string($phoneNumber)) {
+            throw new \RuntimeException(
+                'Recipient phone number snapshot is missing or invalid.'
+            );
+        }
+
+        $phoneNumber = trim($phoneNumber);
+
+        if ($phoneNumber === '') {
+            throw new \RuntimeException(
+                'Recipient phone number snapshot is empty.'
+            );
+        }
+
+        return $phoneNumber;
     }
 
     /**
@@ -231,9 +282,8 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
                 $recipient->provider_message_id =
                     $this->providerMessageId($response);
 
-                // A definitive rejection means the provider did not accept it.
                 $recipient->provider_response =
-                    $this->deliveryMetadata($response, false);
+                    $this->deliveryMetadata($response, false, false);
 
                 $recipient->error_message =
                     $this->errorMessage(
@@ -256,12 +306,14 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
      */
     private function markFailed(
         array $response,
-        bool $ambiguous
+        bool $ambiguous,
+        bool $retryable = true
     ): void {
         $this->updateClaimedRecipient(
             function (SmsCampaignRecipient $recipient) use (
                 $response,
-                $ambiguous
+                $ambiguous,
+                $retryable
             ) {
                 $timestamp = now();
 
@@ -272,7 +324,11 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
                     $this->providerMessageId($response);
 
                 $recipient->provider_response =
-                    $this->deliveryMetadata($response, $ambiguous);
+                    $this->deliveryMetadata(
+                        $response,
+                        $ambiguous,
+                        $retryable
+                    );
 
                 $recipient->error_message =
                     $this->errorMessage(
@@ -319,7 +375,8 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
 
             if (
                 !$recipient
-                || $recipient->delivery_status !== SmsCampaignRecipient::STATUS_QUEUED
+                || $recipient->delivery_status
+                    !== SmsCampaignRecipient::STATUS_QUEUED
             ) {
                 return;
             }
@@ -333,9 +390,14 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
      */
     private function deliveryMetadata(
         array $response,
-        bool $ambiguous
+        bool $ambiguous,
+        bool $retryable = true
     ): array {
-        $providerResponse = $response['provider_response'] ?? [];
+        /*
+         * Preserve the complete gateway response if it does not provide
+         * a separate provider_response field.
+         */
+        $providerResponse = $response['provider_response'] ?? $response;
 
         if (!is_array($providerResponse)) {
             $providerResponse = [
@@ -343,8 +405,15 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
             ];
         }
 
+        /*
+         * Remove any gateway-supplied delivery metadata.
+         * These values must be controlled by our application.
+         */
+        unset($providerResponse['_delivery']);
+
         $providerResponse['_delivery'] = [
             'ambiguous' => $ambiguous,
+            'retryable' => $retryable,
             'recorded_at' => now()->toIso8601String(),
         ];
 
@@ -400,10 +469,14 @@ class SendSmsCampaignRecipientJob implements ShouldQueue
             'exception' => $exception?->getMessage(),
         ]);
 
-        $this->markFailed([
-            'error' => $exception?->getMessage()
-                ?? 'SMS queue job failed unexpectedly.',
-            'provider_response' => null,
-        ], true);
+        $this->markFailed(
+            [
+                'error' => $exception?->getMessage()
+                    ?? 'SMS queue job failed unexpectedly.',
+                'provider_response' => null,
+            ],
+            true,
+            false
+        );
     }
 }

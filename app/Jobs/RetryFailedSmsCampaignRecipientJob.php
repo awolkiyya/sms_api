@@ -53,6 +53,10 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
         )->onQueue('sms-campaigns');
     }
 
+    /**
+     * Execute either the campaign retry coordinator
+     * or a single recipient retry.
+     */
     public function handle(
         SmsGatewayInterface $smsGateway,
         SmsCampaignRecipientMessageService $messageService
@@ -81,17 +85,19 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
 
     /**
      * Process one bounded campaign retry chunk.
+     *
+     * Uses keyset pagination so large campaigns do not load
+     * all eligible recipients into memory.
      */
     private function processCampaignRetries(): void
     {
         $campaign = SmsCampaign::query()
             ->find($this->campaignId);
 
-        if (!$campaign) {
-            return;
-        }
-
-        if ($campaign->status === SmsCampaign::STATUS_CANCELLED) {
+        if (
+            !$campaign
+            || $campaign->status === SmsCampaign::STATUS_CANCELLED
+        ) {
             return;
         }
 
@@ -107,10 +113,28 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
                 SmsCampaignRecipient::STATUS_FAILED
             )
             ->where('attempts', '<', $maxAttempts)
+
+            // Required recipient snapshots.
+            ->whereNotNull('phone_number_snapshot')
+            ->whereRaw("BTRIM(phone_number_snapshot) <> ''")
+            ->whereNotNull('owner_name_snapshot')
+            ->whereRaw("BTRIM(owner_name_snapshot) <> ''")
+            ->whereNotNull('unpaid_licenses_count')
+            ->where('unpaid_licenses_count', '>', 0)
+
+            // Exclude ambiguous outcomes.
             ->where(function ($query) {
                 $query->whereNull('provider_response')
                     ->orWhereRaw(
                         "COALESCE(provider_response->'_delivery'->>'ambiguous', 'false') <> 'true'"
+                    );
+            })
+
+            // Exclude non-retryable outcomes.
+            ->where(function ($query) {
+                $query->whereNull('provider_response')
+                    ->orWhereRaw(
+                        "COALESCE(provider_response->'_delivery'->>'retryable', 'true') <> 'false'"
                     );
             });
 
@@ -133,7 +157,7 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
 
         foreach ($recipientIds as $recipientId) {
             $jobs[] = new self(
-                (string) $recipientId
+                recipientId: (string) $recipientId
             );
         }
 
@@ -147,6 +171,10 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
                 $campaignId,
                 $lastRecipientId
             ) {
+                /*
+                 * Continue only after every job in this batch
+                 * has finished.
+                 */
                 self::dispatch(
                     null,
                     $campaignId,
@@ -159,6 +187,9 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
 
     /**
      * Retry one recipient.
+     *
+     * Sending uses snapshots only.
+     * No trader or annual-trader relationship is loaded.
      */
     private function retryOneRecipient(
         SmsGatewayInterface $smsGateway,
@@ -173,38 +204,43 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
         $sendAttempted = false;
 
         try {
+            $phoneNumber = $this->validatedPhoneNumber(
+                $recipient->phone_number_snapshot
+            );
+
+            /*
+             * Build the message from the saved recipient snapshots.
+             */
             $message = $messageService->build($recipient);
 
+            /*
+             * From this point onward, gateway acceptance is possible.
+             */
             $sendAttempted = true;
 
             $response = $smsGateway->send(
-                $recipient->phone_number_snapshot,
+                $phoneNumber,
                 $message
             );
 
-            if (!empty($response['accepted'])) {
-                $this->markSent($response);
+            $this->handleGatewayResponse($response);
 
-                return;
-            }
-
-            if (!empty($response['rejected'])) {
-                $this->markRejected($response);
-
-                return;
-            }
-
-            $this->markFailed(
-                $response,
-                (bool) ($response['ambiguous'] ?? false)
-            );
         } catch (Throwable $exception) {
+            /*
+             * Before gateway call:
+             *   Permanent local failure until corrected.
+             *
+             * After gateway call:
+             *   Ambiguous outcome because the provider may
+             *   already have accepted the SMS.
+             */
             $this->markFailed(
                 [
                     'error' => $exception->getMessage(),
                     'provider_response' => null,
                 ],
-                $sendAttempted
+                ambiguous: $sendAttempted,
+                retryable: !$sendAttempted
             );
 
             Log::error('SMS recipient retry failed.', [
@@ -217,7 +253,102 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
     }
 
     /**
+     * Validate the recipient phone snapshot.
+     */
+    private function validatedPhoneNumber(mixed $phoneNumber): string
+    {
+        if (!is_string($phoneNumber)) {
+            throw new RuntimeException(
+                'Recipient phone number snapshot is missing or invalid.'
+            );
+        }
+
+        $phoneNumber = trim($phoneNumber);
+
+        if ($phoneNumber === '') {
+            throw new RuntimeException(
+                'Recipient phone number snapshot is empty.'
+            );
+        }
+
+        return $phoneNumber;
+    }
+
+    /**
+     * Interpret the SMS gateway response.
+     *
+     * Accepted:
+     *   SENT
+     *
+     * Definitively rejected:
+     *   REJECTED
+     *
+     * Unknown or invalid:
+     *   FAILED + ambiguous
+     */
+    private function handleGatewayResponse(mixed $response): void
+    {
+        if (!is_array($response)) {
+            $this->markFailed(
+                [
+                    'error' => 'Invalid SMS gateway response.',
+                    'provider_response' => null,
+                ],
+                ambiguous: true,
+                retryable: false
+            );
+
+            return;
+        }
+
+        $accepted = ($response['accepted'] ?? false) === true;
+        $rejected = ($response['rejected'] ?? false) === true;
+
+        /*
+         * Contradictory responses cannot be trusted.
+         */
+        if ($accepted && $rejected) {
+            $this->markFailed(
+                [
+                    'error' => 'SMS gateway returned contradictory acceptance and rejection results.',
+                    'provider_response' => $response,
+                ],
+                ambiguous: true,
+                retryable: false
+            );
+
+            return;
+        }
+
+        if ($accepted) {
+            $this->markSent($response);
+
+            return;
+        }
+
+        if ($rejected) {
+            $this->markRejected($response);
+
+            return;
+        }
+
+        /*
+         * An unknown response is always ambiguous.
+         * Never trust ambiguous=false from an unknown response.
+         */
+        $this->markFailed(
+            $response,
+            ambiguous: true,
+            retryable: false
+        );
+    }
+
+    /**
      * Atomically claim an eligible failed recipient.
+     *
+     * Lock order:
+     * 1. Campaign
+     * 2. Recipient
      */
     private function claimRecipient(): ?SmsCampaignRecipient
     {
@@ -259,22 +390,28 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
                     !== SmsCampaignRecipient::STATUS_FAILED
                 || $recipient->attempts >= $maxAttempts
                 || $this->hasAmbiguousOutcome($recipient)
+                || !$this->hasRetryableOutcome($recipient)
+                || !$this->hasRequiredSnapshots($recipient)
             ) {
                 return null;
             }
+
+            $timestamp = now();
 
             $recipient->delivery_status =
                 SmsCampaignRecipient::STATUS_QUEUED;
 
             $recipient->attempts++;
-            $recipient->queued_at = now();
-            $recipient->last_attempted_at = now();
+            $recipient->queued_at = $timestamp;
+            $recipient->last_attempted_at = $timestamp;
             $recipient->failed_at = null;
             $recipient->error_message = null;
 
             $recipient->save();
 
-            // Reopen the campaign while retry processing is in progress.
+            /*
+             * Reopen a completed/failed campaign while retrying.
+             */
             if ($campaign->status !== SmsCampaign::STATUS_PROCESSING) {
                 $campaign->status = SmsCampaign::STATUS_PROCESSING;
                 $campaign->completed_at = null;
@@ -287,23 +424,65 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
     }
 
     /**
-     * Mark recipient as successfully sent.
+     * Verify all required recipient snapshots exist.
+     */
+    private function hasRequiredSnapshots(
+        SmsCampaignRecipient $recipient
+    ): bool {
+        return is_string($recipient->phone_number_snapshot)
+            && trim($recipient->phone_number_snapshot) !== ''
+            && is_string($recipient->owner_name_snapshot)
+            && trim($recipient->owner_name_snapshot) !== ''
+            && $recipient->unpaid_licenses_count !== null
+            && (int) $recipient->unpaid_licenses_count > 0;
+    }
+
+    /**
+     * Determine whether the previous failure is retryable.
+     *
+     * Malformed metadata is never retryable.
+     */
+    private function hasRetryableOutcome(
+        SmsCampaignRecipient $recipient
+    ): bool {
+        $providerResponse = $this->normalizeProviderResponse(
+            $recipient->provider_response
+        );
+
+        if ($providerResponse === null) {
+            return $recipient->provider_response === null;
+        }
+
+        return filter_var(
+            data_get(
+                $providerResponse,
+                '_delivery.retryable',
+                true
+            ),
+            FILTER_VALIDATE_BOOLEAN
+        );
+    }
+
+    /**
+     * Mark recipient as successfully accepted by the gateway.
      */
     private function markSent(array $response): void
     {
         $this->updateClaimedRecipient(
             function (SmsCampaignRecipient $recipient) use ($response) {
+                $timestamp = now();
+
                 $recipient->delivery_status =
                     SmsCampaignRecipient::STATUS_SENT;
 
                 $recipient->provider_message_id =
-                    $response['provider_message_id'] ?? null;
+                    $this->providerMessageId($response);
 
                 $recipient->provider_response =
-                    $this->deliveryMetadata($response, false);
+                    $this->deliveryMetadata($response, false, false);
 
                 $recipient->error_message = null;
-                $recipient->sent_at = now();
+                $recipient->sent_at = $timestamp;
                 $recipient->failed_at = null;
 
                 $recipient->save();
@@ -312,28 +491,30 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
     }
 
     /**
-     * Mark recipient as rejected by the gateway.
+     * Mark recipient as definitively rejected by the gateway.
      */
     private function markRejected(array $response): void
     {
         $this->updateClaimedRecipient(
             function (SmsCampaignRecipient $recipient) use ($response) {
+                $timestamp = now();
+
                 $recipient->delivery_status =
                     SmsCampaignRecipient::STATUS_REJECTED;
 
                 $recipient->provider_message_id =
-                    $response['provider_message_id'] ?? null;
+                    $this->providerMessageId($response);
 
                 $recipient->provider_response =
-                    $this->deliveryMetadata(
-                        $response,
-                        (bool) ($response['ambiguous'] ?? false)
-                    );
+                    $this->deliveryMetadata($response, false, false);
 
                 $recipient->error_message =
-                    $response['error'] ?? 'SMS was rejected by the gateway.';
+                    $this->errorMessage(
+                        $response,
+                        'SMS was rejected by the gateway.'
+                    );
 
-                $recipient->failed_at = now();
+                $recipient->failed_at = $timestamp;
                 $recipient->sent_at = null;
 
                 $recipient->save();
@@ -343,29 +524,42 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
 
     /**
      * Mark recipient as failed.
+     *
+     * Ambiguous outcomes must never be automatically retried.
      */
     private function markFailed(
         array $response,
-        bool $ambiguous
+        bool $ambiguous,
+        bool $retryable = true
     ): void {
         $this->updateClaimedRecipient(
             function (SmsCampaignRecipient $recipient) use (
                 $response,
-                $ambiguous
+                $ambiguous,
+                $retryable
             ) {
+                $timestamp = now();
+
                 $recipient->delivery_status =
                     SmsCampaignRecipient::STATUS_FAILED;
 
                 $recipient->provider_message_id =
-                    $response['provider_message_id'] ?? null;
+                    $this->providerMessageId($response);
 
                 $recipient->provider_response =
-                    $this->deliveryMetadata($response, $ambiguous);
+                    $this->deliveryMetadata(
+                        $response,
+                        $ambiguous,
+                        $retryable
+                    );
 
                 $recipient->error_message =
-                    $response['error'] ?? 'SMS retry failed.';
+                    $this->errorMessage(
+                        $response,
+                        'SMS retry failed.'
+                    );
 
-                $recipient->failed_at = now();
+                $recipient->failed_at = $timestamp;
                 $recipient->sent_at = null;
 
                 $recipient->save();
@@ -374,7 +568,7 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
     }
 
     /**
-     * Only update recipients that are still QUEUED.
+     * Update a recipient only while it is still QUEUED.
      */
     private function updateClaimedRecipient(callable $callback): void
     {
@@ -432,16 +626,19 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
                 ->where('campaign_id', $campaign->id)
                 ->selectRaw('COUNT(*) AS total_recipients')
                 ->selectRaw(
-                    "COUNT(*) FILTER (WHERE delivery_status = ?) AS total_queued",
+                    'COUNT(*) FILTER (WHERE delivery_status = ?) AS total_queued',
                     [SmsCampaignRecipient::STATUS_QUEUED]
                 )
                 ->selectRaw(
-                    "COUNT(*) FILTER (WHERE delivery_status = ?) AS total_sent",
+                    'COUNT(*) FILTER (WHERE delivery_status = ?) AS total_sent',
                     [SmsCampaignRecipient::STATUS_SENT]
                 )
                 ->selectRaw(
-                    "COUNT(*) FILTER (WHERE delivery_status = ?) AS total_failed",
-                    [SmsCampaignRecipient::STATUS_FAILED]
+                    'COUNT(*) FILTER (WHERE delivery_status IN (?, ?)) AS total_failed',
+                    [
+                        SmsCampaignRecipient::STATUS_FAILED,
+                        SmsCampaignRecipient::STATUS_REJECTED,
+                    ]
                 )
                 ->first();
 
@@ -457,60 +654,81 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
             $campaign->total_failed =
                 (int) $statistics->total_failed;
 
+            /*
+             * Do not mark the campaign completed if recipients
+             * are still QUEUED.
+             */
             if ($campaign->total_queued > 0) {
-                // Remaining QUEUED recipients require investigation/recovery.
                 $campaign->status = SmsCampaign::STATUS_FAILED;
                 $campaign->failed_at = now();
                 $campaign->completed_at = null;
             } else {
-                // Retry processing has finished. Some recipients may remain
-                // FAILED or REJECTED after reaching their retry limit.
+                /*
+                 * COMPLETED means processing has finished.
+                 * Failed/rejected recipient history is preserved.
+                 */
                 $campaign->status = SmsCampaign::STATUS_COMPLETED;
                 $campaign->completed_at = now();
                 $campaign->failed_at = null;
             }
 
             $campaign->save();
-        });
+        }, 3);
     }
 
     /**
-     * Check whether a previous gateway outcome was ambiguous.
+     * Check whether the previous delivery outcome is ambiguous.
      *
-     * Ambiguous recipients must not be retried automatically because
-     * the provider may already have accepted the SMS.
+     * Invalid metadata is conservatively treated as ambiguous.
      */
     private function hasAmbiguousOutcome(
         SmsCampaignRecipient $recipient
     ): bool {
-        $providerResponse = $recipient->provider_response;
+        $providerResponse = $this->normalizeProviderResponse(
+            $recipient->provider_response
+        );
 
-        if (is_string($providerResponse)) {
-            $providerResponse = json_decode(
-                $providerResponse,
-                true
-            );
+        if ($providerResponse === null) {
+            return $recipient->provider_response !== null;
         }
 
-        return is_array($providerResponse)
-            && filter_var(
-                data_get(
-                    $providerResponse,
-                    '_delivery.ambiguous',
-                    false
-                ),
-                FILTER_VALIDATE_BOOLEAN
-            );
+        return filter_var(
+            data_get(
+                $providerResponse,
+                '_delivery.ambiguous',
+                false
+            ),
+            FILTER_VALIDATE_BOOLEAN
+        );
     }
 
     /**
-     * Attach internal delivery metadata to the provider response.
+     * Normalize JSON/string provider response data.
+     */
+    private function normalizeProviderResponse(mixed $response): ?array
+    {
+        if (is_array($response)) {
+            return $response;
+        }
+
+        if (!is_string($response) || trim($response) === '') {
+            return null;
+        }
+
+        $decoded = json_decode($response, true);
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
+     * Preserve provider response data and attach internal metadata.
      */
     private function deliveryMetadata(
         array $response,
-        bool $ambiguous
+        bool $ambiguous,
+        bool $retryable = true
     ): array {
-        $providerResponse = $response['provider_response'] ?? [];
+        $providerResponse = $response['provider_response'] ?? $response;
 
         if (!is_array($providerResponse)) {
             $providerResponse = [
@@ -518,8 +736,11 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
             ];
         }
 
+        unset($providerResponse['_delivery']);
+
         $providerResponse['_delivery'] = [
             'ambiguous' => $ambiguous,
+            'retryable' => $retryable,
             'recorded_at' => now()->toIso8601String(),
         ];
 
@@ -527,13 +748,55 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
     }
 
     /**
-     * Handle unexpected permanent queue failure after claiming a recipient.
-     *
-     * Conservatively mark the outcome ambiguous to prevent duplicate SMS.
+     * Extract a valid provider message ID.
+     */
+    private function providerMessageId(array $response): ?string
+    {
+        $messageId = $response['provider_message_id'] ?? null;
+
+        if (!is_string($messageId) && !is_numeric($messageId)) {
+            return null;
+        }
+
+        $messageId = trim((string) $messageId);
+
+        return $messageId !== '' ? $messageId : null;
+    }
+
+    /**
+     * Extract a safe error message.
+     */
+    private function errorMessage(
+        array $response,
+        string $default
+    ): string {
+        $error = $response['error'] ?? null;
+
+        if (!is_string($error) && !is_numeric($error)) {
+            return $default;
+        }
+
+        $error = trim((string) $error);
+
+        return $error !== '' ? $error : $default;
+    }
+
+    /**
+     * Handle unexpected permanent queue failure.
      */
     public function failed(?Throwable $exception): void
     {
         if ($this->recipientId === null) {
+            Log::error('SMS campaign retry coordinator permanently failed.', [
+                'campaign_id' => $this->campaignId,
+                'exception' => $exception?->getMessage(),
+            ]);
+
+            /*
+             * Do not mark the campaign terminal here.
+             * A coordinator failure can occur after a batch has
+             * already been dispatched.
+             */
             return;
         }
 
@@ -543,10 +806,12 @@ class RetryFailedSmsCampaignRecipientJob implements ShouldQueue
                     ?? 'SMS retry queue job failed unexpectedly.',
                 'provider_response' => null,
             ],
-            true
+            ambiguous: true,
+            retryable: false
         );
 
         Log::error('SMS recipient retry queue job permanently failed.', [
+            'campaign_id' => $this->campaignId,
             'recipient_id' => $this->recipientId,
             'exception' => $exception?->getMessage(),
         ]);

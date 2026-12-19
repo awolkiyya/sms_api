@@ -74,7 +74,7 @@ class SmsCampaignRecipientSelectionService
                 'trader_id',
             ])
 
-            // Count all unpaid licenses belonging to this annual trader.
+            // Count unpaid licenses for this annual trader only.
             ->withCount([
                 'licenses as unpaid_licenses_count' => function (
                     Builder $query
@@ -86,20 +86,19 @@ class SmsCampaignRecipientSelectionService
                 },
             ])
 
-            // Load the trader information needed for recipient snapshots.
+            // Load only fields that still exist in the traders table.
             ->with([
                 'trader' => function (Builder $query) {
                     $query->select([
                         'id',
                         'tin',
-                        'business_name',
                         'owner_name',
                         'phone_number',
                     ]);
                 },
             ])
 
-            // Only the selected annual period.
+            // Restrict to the campaign's annual period.
             ->where(
                 'annual_period_id',
                 $campaign->annual_period_id

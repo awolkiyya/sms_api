@@ -12,7 +12,7 @@ return new class extends Migration
     {
         /*
         |--------------------------------------------------------------------------
-        | 1. Add Historical Identity Snapshots
+        | 1. Add Historical Identity and SMS Content Snapshots
         |--------------------------------------------------------------------------
         */
 
@@ -20,6 +20,10 @@ return new class extends Migration
             $table->string('tin_snapshot', 50)->nullable();
             $table->string('business_name_snapshot')->nullable();
             $table->string('owner_name_snapshot')->nullable();
+
+            // Snapshot used to generate the payment reminder SMS.
+            // NULL is allowed for historical recipients.
+            $table->unsignedInteger('unpaid_licenses_count')->nullable();
         });
 
         /*

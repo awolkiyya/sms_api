@@ -2,7 +2,6 @@
 
 namespace App\Modules\Sms\Services;
 
-use App\Models\AnnualTraderLicense;
 use App\Models\SmsCampaign;
 use App\Models\SmsCampaignRecipient;
 use Illuminate\Support\Carbon;
@@ -24,24 +23,19 @@ class SmsCampaignRecipientMessageService
     /**
      * Build the personalized message for one campaign recipient.
      *
-     * Uses the saved campaign message template so retries
-     * always use the original campaign message.
+     * Uses saved recipient snapshots and the saved campaign
+     * message template so retries use the original information.
      */
     public function build(SmsCampaignRecipient $recipient): string
     {
-        $recipient->loadMissing([
-            'campaign.annualPeriod',
-            'annualTrader.trader',
-        ]);
+        $recipient->loadMissing('campaign.annualPeriod');
 
         $campaign = $recipient->campaign;
         $annualPeriod = $campaign?->annualPeriod;
-        $annualTrader = $recipient->annualTrader;
-        $trader = $annualTrader?->trader;
 
-        if (!$campaign || !$annualPeriod || !$annualTrader || !$trader) {
+        if (!$campaign || !$annualPeriod) {
             throw new RuntimeException(
-                'Recipient, campaign, annual period, or trader information is missing.'
+                'Recipient campaign or annual period information is missing.'
             );
         }
 
@@ -62,19 +56,7 @@ class SmsCampaignRecipientMessageService
         }
 
         /*
-         * Ensure the recipient belongs to the campaign's annual period.
-         */
-        if (
-            (string) $annualTrader->annual_period_id
-            !== (string) $campaign->annual_period_id
-        ) {
-            throw new RuntimeException(
-                'The recipient annual registration does not belong to the campaign annual period.'
-            );
-        }
-
-        /*
-         * Use the saved campaign message template snapshot.
+         * Use the saved campaign message template.
          */
         $template = $campaign->message_body;
 
@@ -85,15 +67,15 @@ class SmsCampaignRecipientMessageService
         }
 
         /*
-         * Resolve owner/manager information.
+         * Resolve owner information from the recipient snapshot.
          */
         $ownerName = trim(
-            (string) ($trader->owner_name ?? '')
+            (string) ($recipient->owner_name_snapshot ?? '')
         );
 
         if ($ownerName === '') {
             throw new RuntimeException(
-                "Trader owner name is missing for trader ID: {$trader->id}."
+                "Recipient owner name snapshot is missing for recipient ID: {$recipient->id}."
             );
         }
 
@@ -134,25 +116,23 @@ class SmsCampaignRecipientMessageService
         /*
          * Payment reminder:
          *
-         * Count unpaid licenses belonging to this trader
-         * in this exact annual registration.
+         * Read the unpaid license count saved when the
+         * recipient was generated.
          *
-         * One trader can have multiple unpaid licenses,
-         * but still receives only one SMS.
+         * One trader receives one SMS containing the total
+         * number of unpaid licenses.
          */
         if (
             $campaign->campaign_type === SmsCampaign::TYPE_PAYMENT_REMINDER
         ) {
-            $unrenewedLicenseCount = $annualTrader->licenses()
-                ->where(
-                    'payment_status',
-                    AnnualTraderLicense::PAYMENT_UNPAID
-                )
-                ->count();
+            $unrenewedLicenseCount = $recipient->unpaid_licenses_count;
 
-            if ($unrenewedLicenseCount < 1) {
+            if (
+                $unrenewedLicenseCount === null
+                || $unrenewedLicenseCount < 1
+            ) {
                 throw new RuntimeException(
-                    "No unrenewed licenses found for annual trader ID: {$annualTrader->id}."
+                    "Valid unpaid license count is missing for recipient ID: {$recipient->id}."
                 );
             }
 
@@ -168,9 +148,8 @@ class SmsCampaignRecipientMessageService
         }
 
         /*
-         * Penalty notices require an official license-specific
-         * penalty assessment source. Do not use an arbitrary
-         * business name when a trader owns multiple licenses.
+         * Penalty notices remain disabled until an official
+         * license-specific penalty assessment is implemented.
          */
         if (
             $campaign->campaign_type === SmsCampaign::TYPE_PENALTY_NOTICE

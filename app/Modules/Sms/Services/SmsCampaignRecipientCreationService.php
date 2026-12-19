@@ -24,7 +24,8 @@ class SmsCampaignRecipientCreationService
      * Generate one recipient per trader in bounded chunks.
      *
      * Each recipient stores:
-     * - Trader identity snapshots.
+     * - TIN snapshot.
+     * - Owner name snapshot.
      * - Phone number snapshot.
      * - Total unpaid licenses count.
      *
@@ -80,9 +81,8 @@ class SmsCampaignRecipientCreationService
                             $annualTrader->unpaid_licenses_count ?? 0
                         );
 
-                        // A recipient represents a trader, not a license.
-                        // Only traders with at least one unpaid license
-                        // should be selected.
+                        // One recipient represents one trader,
+                        // regardless of the number of unpaid licenses.
                         if ($unpaidLicensesCount < 1) {
                             continue;
                         }
@@ -90,19 +90,26 @@ class SmsCampaignRecipientCreationService
                         $records[] = [
                             'id' => (string) Str::uuid(),
                             'campaign_id' => $campaignId,
+
+                            // Historical reference only.
                             'annual_trader_id' => $annualTrader->id,
 
                             // Historical identity snapshots.
                             'tin_snapshot' => $trader->tin,
-                            'business_name_snapshot' => $trader->business_name,
+
+                            // Business name is no longer a trader-level field.
+                            // Keep NULL for newly generated payment reminders.
+                            'business_name_snapshot' => null,
+
                             'owner_name_snapshot' => $trader->owner_name,
 
-                            // One phone number and one SMS per trader.
+                            // Actual SMS destination snapshot.
                             'phone_number_snapshot' => trim(
                                 $trader->phone_number
                             ),
 
-                            // Total unpaid licenses belonging to this trader.
+                            // Total unpaid licenses for this trader
+                            // in the campaign's annual period.
                             'unpaid_licenses_count' => $unpaidLicensesCount,
 
                             'delivery_status' => SmsCampaignRecipient::STATUS_PENDING,

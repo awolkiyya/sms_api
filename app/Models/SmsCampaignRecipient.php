@@ -10,35 +10,13 @@ class SmsCampaignRecipient extends Model
 {
     use HasUuids;
 
-    /*
-    |--------------------------------------------------------------------------
-    | Maximum Attempts
-    |--------------------------------------------------------------------------
-    */
-
     public const MAX_ATTEMPTS = 3;
 
-    /*
-    |--------------------------------------------------------------------------
-    | Delivery Statuses
-    |--------------------------------------------------------------------------
-    */
-
     public const STATUS_PENDING = 'PENDING';
-
     public const STATUS_QUEUED = 'QUEUED';
-
     public const STATUS_SENT = 'SENT';
-
     public const STATUS_FAILED = 'FAILED';
-
     public const STATUS_REJECTED = 'REJECTED';
-
-    /*
-    |--------------------------------------------------------------------------
-    | Model Configuration
-    |--------------------------------------------------------------------------
-    */
 
     protected $table = 'sms_campaign_recipients';
 
@@ -59,6 +37,9 @@ class SmsCampaignRecipient extends Model
         'business_name_snapshot',
         'owner_name_snapshot',
 
+        // Snapshot used to generate the SMS content.
+        'unpaid_licenses_count',
+
         // Actual destination used for SMS delivery.
         'phone_number_snapshot',
 
@@ -74,38 +55,22 @@ class SmsCampaignRecipient extends Model
         'attempts',
     ];
 
-    /*
-    |--------------------------------------------------------------------------
-    | Attribute Casting
-    |--------------------------------------------------------------------------
-    */
-
     protected function casts(): array
     {
         return [
+            'unpaid_licenses_count' => 'integer',
+
             'provider_response' => 'array',
 
             'queued_at' => 'datetime',
-
             'last_attempted_at' => 'datetime',
-
             'sent_at' => 'datetime',
-
             'failed_at' => 'datetime',
 
             'attempts' => 'integer',
         ];
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Relationships
-    |--------------------------------------------------------------------------
-    */
-
-    /**
-     * Campaign associated with this recipient.
-     */
     public function campaign(): BelongsTo
     {
         return $this->belongsTo(
@@ -113,12 +78,6 @@ class SmsCampaignRecipient extends Model
             'campaign_id'
         );
     }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Delivery Status Helpers
-    |--------------------------------------------------------------------------
-    */
 
     public function isPending(): bool
     {
@@ -145,12 +104,6 @@ class SmsCampaignRecipient extends Model
         return $this->delivery_status === self::STATUS_REJECTED;
     }
 
-    /**
-     * Determine whether the delivery has a final recorded outcome.
-     *
-     * QUEUED is deliberately excluded because its gateway outcome
-     * may still be unknown.
-     */
     public function hasTerminalStatus(): bool
     {
         return in_array(
@@ -164,17 +117,6 @@ class SmsCampaignRecipient extends Model
         );
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Gateway Outcome Helpers
-    |--------------------------------------------------------------------------
-    */
-
-    /**
-     * Determine whether the gateway outcome is ambiguous.
-     *
-     * Ambiguous outcomes must never be automatically retried.
-     */
     public function hasAmbiguousOutcome(): bool
     {
         $providerResponse = $this->provider_response;
@@ -192,9 +134,6 @@ class SmsCampaignRecipient extends Model
         return ($deliveryMetadata['ambiguous'] ?? false) === true;
     }
 
-    /**
-     * Determine whether the gateway response contains delivery metadata.
-     */
     public function hasDeliveryMetadata(): bool
     {
         return is_array($this->provider_response)
@@ -202,28 +141,11 @@ class SmsCampaignRecipient extends Model
             && is_array($this->provider_response['_delivery']);
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | Retry Helpers
-    |--------------------------------------------------------------------------
-    */
-
-    /**
-     * Determine whether the maximum number of attempts has been reached.
-     */
     public function hasExceededRetryLimit(): bool
     {
         return $this->attempts >= self::MAX_ATTEMPTS;
     }
 
-    /**
-     * Determine whether this recipient is eligible for retry.
-     *
-     * Only definite FAILED outcomes can be retried.
-     *
-     * REJECTED recipients are never retried.
-     * Ambiguous outcomes are never automatically retried.
-     */
     public function canRetry(): bool
     {
         return $this->isFailed()
@@ -231,9 +153,6 @@ class SmsCampaignRecipient extends Model
             && !$this->hasAmbiguousOutcome();
     }
 
-    /**
-     * Determine whether the recipient has permanently failed.
-     */
     public function isPermanentlyFailed(): bool
     {
         return $this->isRejected()
@@ -246,9 +165,6 @@ class SmsCampaignRecipient extends Model
             );
     }
 
-    /**
-     * Determine whether the recipient is waiting for another attempt.
-     */
     public function isRetryable(): bool
     {
         return $this->canRetry();
