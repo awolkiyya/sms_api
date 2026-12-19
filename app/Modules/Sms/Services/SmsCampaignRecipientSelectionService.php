@@ -6,6 +6,7 @@ use App\Models\AnnualTrader;
 use App\Models\AnnualTraderLicense;
 use App\Models\SmsCampaign;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -44,17 +45,6 @@ class SmsCampaignRecipientSelectionService
 
     /**
      * Select one recipient per trader with at least one unpaid license.
-     *
-     * Example:
-     *
-     * Trader A:
-     *   License 1: UNPAID
-     *   License 2: UNPAID
-     *   License 3: PAID
-     *
-     * Result:
-     *   One recipient for Trader A.
-     *   unpaid_licenses_count = 2
      */
     private function selectUnpaidRecipients(
         SmsCampaign $campaign
@@ -74,7 +64,6 @@ class SmsCampaignRecipientSelectionService
                 'trader_id',
             ])
 
-            // Count unpaid licenses for this annual trader only.
             ->withCount([
                 'licenses as unpaid_licenses_count' => function (
                     Builder $query
@@ -86,9 +75,8 @@ class SmsCampaignRecipientSelectionService
                 },
             ])
 
-            // Load only fields that still exist in the traders table.
             ->with([
-                'trader' => function (Builder $query) {
+                'trader' => function (BelongsTo $query) {
                     $query->select([
                         'id',
                         'tin',
@@ -98,13 +86,11 @@ class SmsCampaignRecipientSelectionService
                 },
             ])
 
-            // Restrict to the campaign's annual period.
             ->where(
                 'annual_period_id',
                 $campaign->annual_period_id
             )
 
-            // Only traders with at least one unpaid license.
             ->whereHas('licenses', function (Builder $query) {
                 $query->where(
                     'payment_status',
@@ -112,13 +98,11 @@ class SmsCampaignRecipientSelectionService
                 );
             })
 
-            // A trader must have a usable phone number.
             ->whereHas('trader', function (Builder $query) {
                 $query->whereNotNull('phone_number')
                     ->whereRaw("BTRIM(phone_number) <> ''");
             })
 
-            // Stable ordering for chunkById().
             ->orderBy('id');
     }
 }
