@@ -7,8 +7,10 @@ use App\Models\AnnualTrader;
 use App\Models\AnnualTraderLicense;
 use App\Models\SmsCampaignRecipient;
 use App\Models\Trader;
+use App\Models\TraderLicense;
 use Illuminate\Support\Collection;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Support\Facades\DB;
 
 class DashboardService
 {
@@ -95,53 +97,58 @@ class DashboardService
     /**
      * Calculate dashboard statistics.
      *
-     * Payment statistics count annual traders with at least
-     * one license in the corresponding payment status.
+     * Global statistics:
+     * - Total traders
+     * - Total master licenses
+     *
+     * Selected annual period statistics:
+     * - Annual traders
+     * - Annual renewed licenses
+     * - Annual not renewed licenses
+     * - Submitted SMS messages
      */
     private function getStatistics(?AnnualPeriod $period): array
     {
         $totalTraders = Trader::query()->count();
 
+        $totalLicenses = TraderLicense::query()->count();
+
         if (!$period) {
             return [
                 'total_traders' => $totalTraders,
+                'total_licenses' => $totalLicenses,
                 'annual_traders' => 0,
-                'paid_traders' => 0,
-                'unpaid_traders' => 0,
+                'annual_renewed' => 0,
+                'annual_not_renewed' => 0,
                 'sms_submitted' => 0,
             ];
         }
 
+        $annualTraders = AnnualTrader::query()
+            ->where('annual_period_id', $period->id)
+            ->count();
+
         $paidStatus = AnnualTraderLicense::PAYMENT_PAID;
         $unpaidStatus = AnnualTraderLicense::PAYMENT_UNPAID;
 
-        $annualTraderStatistics = AnnualTrader::query()
-            ->where('annual_period_id', $period->id)
-            ->selectRaw('COUNT(*) AS total')
+        $annualLicenseStatistics = DB::table('annual_trader_licenses as atl')
+            ->join(
+                'annual_traders as at',
+                'at.id',
+                '=',
+                'atl.annual_trader_id'
+            )
+            ->where('at.annual_period_id', $period->id)
             ->selectRaw(
-                "
-                COUNT(*) FILTER (
-                    WHERE EXISTS (
-                        SELECT 1
-                        FROM annual_trader_licenses AS atl
-                        WHERE atl.annual_trader_id = annual_traders.id
-                            AND atl.payment_status = ?
-                    )
-                ) AS paid
-                ",
+                'COUNT(*) FILTER (
+                    WHERE atl.payment_status = ?
+                ) AS annual_renewed',
                 [$paidStatus]
             )
             ->selectRaw(
-                "
-                COUNT(*) FILTER (
-                    WHERE EXISTS (
-                        SELECT 1
-                        FROM annual_trader_licenses AS atl
-                        WHERE atl.annual_trader_id = annual_traders.id
-                            AND atl.payment_status = ?
-                    )
-                ) AS unpaid
-                ",
+                'COUNT(*) FILTER (
+                    WHERE atl.payment_status = ?
+                ) AS annual_not_renewed',
                 [$unpaidStatus]
             )
             ->first();
@@ -156,11 +163,17 @@ class DashboardService
         return [
             'total_traders' => $totalTraders,
 
-            'annual_traders' => (int) ($annualTraderStatistics->total ?? 0),
+            'total_licenses' => $totalLicenses,
 
-            'paid_traders' => (int) ($annualTraderStatistics->paid ?? 0),
+            'annual_traders' => $annualTraders,
 
-            'unpaid_traders' => (int) ($annualTraderStatistics->unpaid ?? 0),
+            'annual_renewed' => (int) (
+                $annualLicenseStatistics->annual_renewed ?? 0
+            ),
+
+            'annual_not_renewed' => (int) (
+                $annualLicenseStatistics->annual_not_renewed ?? 0
+            ),
 
             'sms_submitted' => $smsSubmitted,
         ];

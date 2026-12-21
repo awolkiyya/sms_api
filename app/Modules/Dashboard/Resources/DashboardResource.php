@@ -1,4 +1,5 @@
 <?php
+
 namespace App\Modules\Dashboard\Resources;
 
 use Illuminate\Http\Request;
@@ -11,6 +12,8 @@ class DashboardResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
+        $statistics = $this->resource['statistics'] ?? [];
+
         return [
             'annual_periods' => $this->resource['annual_periods'] ?? [],
 
@@ -18,23 +21,27 @@ class DashboardResource extends JsonResource
 
             'statistics' => [
                 'total_traders' => (int) (
-                    $this->resource['statistics']['total_traders'] ?? 0
+                    $statistics['total_traders'] ?? 0
+                ),
+
+                'total_licenses' => (int) (
+                    $statistics['total_licenses'] ?? 0
                 ),
 
                 'annual_traders' => (int) (
-                    $this->resource['statistics']['annual_traders'] ?? 0
+                    $statistics['annual_traders'] ?? 0
                 ),
 
-                'paid_traders' => (int) (
-                    $this->resource['statistics']['paid_traders'] ?? 0
+                'annual_renewed' => (int) (
+                    $statistics['annual_renewed'] ?? 0
                 ),
 
-                'unpaid_traders' => (int) (
-                    $this->resource['statistics']['unpaid_traders'] ?? 0
+                'annual_not_renewed' => (int) (
+                    $statistics['annual_not_renewed'] ?? 0
                 ),
 
                 'sms_submitted' => (int) (
-                    $this->resource['statistics']['sms_submitted'] ?? 0
+                    $statistics['sms_submitted'] ?? 0
                 ),
             ],
         ];
